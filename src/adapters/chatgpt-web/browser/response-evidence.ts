@@ -1,5 +1,6 @@
 import type { ChatGptResponseBinding } from "./response-source";
 import { ChatGptDeltaCursor, isResponseMetadataRemoval, isValuelessResponseRemoval, isResponseStreamHandoff } from "./response-protocol";
+import { responseNotification } from "./response-notifications";
 
 export interface ChatGptResponseEvidenceLimits { maxBytes?: number; maxEvents?: number }
 type ResponseEvidenceEvent = "message" | "delta_encoding" | "delta";
@@ -83,6 +84,11 @@ export class ChatGptResponseEvidence {
         let v: unknown;
         try { v = JSON.parse(data); } catch { shape = "malformed"; throw Error(); }
         if (v === "v1" && event !== "delta") { shape = "encoding"; safe = data; }
+        else if (object(v) && event === "message" && responseNotification(v, event)) {
+          // Presentation payloads (toasts, effects, debug data) can contain private text. Keep only
+          // the type; replay ignores the projected notice exactly as it ignored the original.
+          shape = "control"; safe = JSON.stringify({ type: v.type });
+        }
         else if (object(v) && event !== "delta_encoding") {
           if (event === "delta" && !Object.hasOwn(v, "v") && !isValuelessResponseRemoval(v)) throw Error();
           shape = v.message || v.type === "input_message" ? "message" : Object.hasOwn(v, "v") || isValuelessResponseRemoval(v) ? "patch" : "control";

@@ -158,7 +158,7 @@ test("URL moderation control replays while its opaque link-check payload stays p
 });
 
 test("unknown event failure captures the remaining same-chunk terminal events without storing unknown secrets", () => {
-  const source = capture(frames([{ type: "future-protocol", payload: "SECRET_UNKNOWN", private_header: "SECRET_TOKEN" }]), true, 65536);
+  const source = capture(frames([{ type: "future-protocol", status: "aborted", payload: "SECRET_UNKNOWN", private_header: "SECRET_TOKEN" }]), true, 65536);
   expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported" });
   const artifact = source.takeEvidence()!;
   expect(JSON.stringify(artifact)).not.toContain("SECRET");
@@ -354,4 +354,26 @@ test.each([
   expect(artifact.records[0]!.data).toBeUndefined();
   expect(JSON.stringify(artifact)).not.toContain("SECRET");
   expect(replayChatGptResponseEvidence(artifact)).toEqual({ state: "unavailable", reason: "evidence_incomplete" });
+});
+
+test("presentation notices keep only their type in evidence and replay to the same answer", () => {
+  const toast = { type: "toast", level: "warning", message: "SECRET_TOAST", toast_id: "SECRET_ID" };
+  const effect = { type: "client_delight_effect", version: 1, id: "SECRET_EFFECT", effect_id: "effect", asset_path: "/SECRET.json",
+    conversation_id: binding.conversationId, assistant_message_id: "public-answer" };
+  for (const chunk of [1, 13, 4096]) {
+    const source = capture(frames([toast, effect]), true, chunk), artifact = source.takeEvidence()!;
+    expect(source.result().state).toBe("complete");
+    expect(JSON.stringify(artifact)).not.toContain("SECRET");
+    expect(artifact.summary).toMatchObject({ replayable: true, withheld: 0 });
+    expect(artifact.records.filter(r => r.kind === "projected" && r.shape === "control" && r.data?.includes("\"toast\"")))
+      .toHaveLength(1);
+    expect(replayChatGptResponseEvidence(artifact, chunk)).toMatchObject({ state: "replayed", result: source.result() });
+  }
+});
+
+test("an unknown presentation event defers to DOM validation without storing its payload", () => {
+  const source = capture(frames([{ type: "future_effect", payload: "SECRET_UNKNOWN", token: "SECRET_TOKEN" }]));
+  const artifact = source.takeEvidence()!;
+  expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unrecognized", kind: "unsupported" });
+  expect(JSON.stringify(artifact)).not.toContain("SECRET");
 });

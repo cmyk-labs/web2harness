@@ -3,6 +3,8 @@ import { ChatGptResponseEvidence, type ChatGptResponseEvidenceLimits } from "./r
 import { ChatGptDeltaCursor, patchResponseValue, isValuelessResponseRemoval, isResponseStreamHandoff } from "./response-protocol";
 import { responseContent } from "./response-content";
 import { responseCandidateDiagnostics } from "./response-candidate-diagnostics";
+import { responseNotification } from "./response-notifications";
+import { responseMetadataPatch } from "./response-metadata-patches";
 
 type Json = Record<string, any>;
 type Message = { id: string; role: string; channel: unknown; recipient: unknown; status: unknown;
@@ -26,6 +28,13 @@ const publicText = (m: Message) => m.role === "assistant" && ["final", "commenta
   && m.recipient === "all" && !m.hidden && m.contentType === "text";
 const ancillaryTypes = new Set(["resume_conversation_token", "message_marker", "server_ste_metadata",
   "conversation_detail_metadata", "title_generation", "conversation_title", "moderation", "url_moderation"]);
+// An unknown event with these keys could carry a mutation, selection or failure that this
+// projection would hide, so it still fails. Other unknown events only defer the answer to the
+// independent DOM validator: the website may add presentation events at any time.
+const blockingUnknownKeys = new Set(["message", "input_message", "v", "p", "o", "c", "op",
+  "error", "error_code", "status", "end_turn", "is_complete", "finish_details"]);
+const diagnosticEventType = (type: string) => /^[a-z][a-z0-9_-]{0,63}$/.test(type) ? type : "other";
+const count = (counts: Record<string, number>, key: string) => { counts[key] = (counts[key] ?? 0) + 1; };
 
 /** Reconstruct only explicitly public response content. Facts never contain text or source IDs.
  * The v1 delta encoding inherits p/o between top-level frames; patch children use their own context.
@@ -58,6 +67,10 @@ export class ChatGptResponseSource {
   private streamComplete = false;
   private done = false;
   private handedOff = false;
+  private deferredToDom?: string;
+  private readonly notifications: Record<string, number> = {};
+  private readonly ignoredNotifications: Record<string, number> = {};
+  private readonly unrecognizedEvents: Record<string, number> = {};
   private observedDone = false;
   private observedStreamComplete = false;
   private observedPath = "";
@@ -111,6 +124,8 @@ export class ChatGptResponseSource {
   facts() { const result = this.result(); return { frames: this.frames, messageCount: this.messages.size, inputBound: this.inputSeen,
     done: this.done, streamComplete: this.streamComplete, observedDone: this.observedDone, observedStreamComplete: this.observedStreamComplete,
     reason: result.state === "rejected" ? result.reason : this.failure, evidence: this.evidence?.summary(),
+    notifications: { ...this.notifications }, ignoredNotifications: { ...this.ignoredNotifications },
+    unrecognizedEvents: { ...this.unrecognizedEvents },
     candidateAudit: responseCandidateDiagnostics([...this.messages.values()], this.binding.userMessageId),
     publicStates: [...this.messages.values()].filter(publicText).map(m => ({ channel: m.channel,
       finished: m.status === "finished_successfully", endTurn: m.endTurn === true,
@@ -121,16 +136,17 @@ export class ChatGptResponseSource {
 
   private completedMessage(savedAncestors?: ReadonlySet<string>): Message | Exclude<ChatGptResponseSourceResult, { state: "complete" }> {
     if (this.failure) return { state: "rejected", reason: this.failure };
-    if (this.handedOff) {
-      // The site's other transport owns subsequent content. Never commit an initial-stream
-      // candidate or mistake its DONE for logical completion. Explicit failures still win.
+    if (this.handedOff || this.deferredToDom) {
+      // The site's other transport owns subsequent content, or this stream contained events the
+      // projection cannot interpret. Never commit a candidate from it or mistake its DONE for
+      // logical completion; the DOM validator decides. Explicit failures still win.
       if ([...this.messages.values()].some(m => publicText(m) && (m.complete === false
         || (m.finishType !== undefined && m.finishType !== "stop")
         || (m.status !== undefined && m.status !== "in_progress" && m.status !== "finished_successfully")
         || (m.endTurn === true && m.status !== "finished_successfully")))) {
         return { state: "rejected", reason: "response_message_incomplete" };
       }
-      return { state: "rejected", reason: "response_stream_handoff", kind: "unsupported" };
+      return { state: "rejected", reason: this.handedOff ? "response_stream_handoff" : this.deferredToDom!, kind: "unsupported" };
     }
     if (!this.done || !this.streamComplete) return { state: "collecting" };
     if (!this.inputSeen || !this.conversation) return { state: "rejected", reason: "response_identity_incomplete" };
@@ -186,7 +202,8 @@ export class ChatGptResponseSource {
     if (this.completedContent && responseSourceBlocksFallback(this.completedContent)) return { state: "failed" };
     const message = this.completedMessage();
     if ("state" in message) {
-      if (message.state === "rejected") return { state: message.reason === "response_stream_handoff"
+      // An unsupported source no longer decides completion; the DOM validator does.
+      if (message.state === "rejected") return { state: message.kind === "unsupported"
         ? this.inputSeen ? "generating" : "unknown" : message.reason === "response_message_incomplete" ? "interrupted" : "failed" };
       if (message.state === "awaiting_final") return { state: "awaiting_final", conversationId: message.conversationId };
       return { state: this.inputSeen ? "generating" : "unknown" };
@@ -321,6 +338,26 @@ export class ChatGptResponseSource {
     this.transportFrames++;
     if (value === "v1" && this.transportFrames === 1) return;
     if (!object(value)) throw new Error("response_encoding_unsupported");
+    // Presentation notifications and named metadata patches are dispatched before the delta
+    // cursor, as in the official client (build 67419903); they never select a patch context.
+    const notification = responseNotification(value, event);
+    if (notification) {
+      count(this.notifications, notification.type);
+      if (!notification.valid) count(this.ignoredNotifications, notification.type);
+      return;
+    }
+    // Ping is not a second channel for terminal markers or mutations.
+    if (event === "ping") throw new Error("response_event_unsupported");
+    const metadataPatch = responseMetadataPatch(value, event);
+    if (metadataPatch) {
+      const message = this.messages.get(metadataPatch.message_id);
+      if (!message || !publicText(message)) return;
+      if (metadataPatch.type === "writing_blocks_metadata_patch") { this.deferredToDom ??= "response_writing_blocks_unsupported"; return; }
+      // Content projection validates references and defers unsupported ones to the DOM.
+      const references = structuredClone(metadataPatch.content_references);
+      message.references = metadataPatch.op === "replace" ? references : [...message.references, ...references];
+      return;
+    }
     this.cursor.select(value);
     this.bindConversation(value.conversation_id);
     if (value.error || value.error_code || value.type === "error") throw new Error("response_upstream_error");
@@ -342,6 +379,10 @@ export class ChatGptResponseSource {
     if (value.message) { this.readMessage(value.message); return; }
     if (Object.hasOwn(value, "v") || isValuelessResponseRemoval(value)) {
       this.apply(this.cursor.path, this.cursor.operation, value.v, 0); return;
+    }
+    if (event === "message" && typeof value.type === "string" && !Object.keys(value).some(key => blockingUnknownKeys.has(key))) {
+      count(this.unrecognizedEvents, diagnosticEventType(value.type));
+      this.deferredToDom ??= "response_event_unrecognized"; return;
     }
     throw new Error("response_event_unsupported");
   }

@@ -260,7 +260,7 @@ test("completed framing plus unsupported semantics is not mislabeled as network 
   const session = new Session(), source = new ChatGptResponseStream();
   await source.attach(page(session)); source.activate("test prompt");
   session.request(); session.response(); await flush();
-  session.data(wire([...frames.slice(0, 3), { type: "unknown-control" }, ...frames.slice(3)]));
+  session.data(wire([...frames.slice(0, 3), { type: "unknown-control", end_turn: true }, ...frames.slice(3)]));
   await session.complete(true);
   expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported" });
   expect(source.snapshot()).toMatchObject({ transportFailed: true, projection: { observedDone: true, observedStreamComplete: true } });

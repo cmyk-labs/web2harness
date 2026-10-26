@@ -125,7 +125,7 @@ test("handoff does not mask unknown protocols, concealed mutations, identity con
     expect(source.result()).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
     expect(responseSourceBlocksFallback(source.result())).toBeTrue();
   }
-  for (const value of [{ ...handoff, type: "future_handoff" }, { ...handoff, message: {} }, { ...handoff, c: 1 }, { ...handoff, status: "finished_successfully" },
+  for (const value of [{ ...handoff, type: "future_handoff", end_turn: true }, { ...handoff, message: {} }, { ...handoff, c: 1 }, { ...handoff, status: "finished_successfully" },
     { ...handoff, metadata: { is_complete: true } }]) {
     const result = project([...begin(), value, ...end()]).result();
     expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
@@ -135,7 +135,7 @@ test("handoff does not mask unknown protocols, concealed mutations, identity con
     [[{ ...handoff, conversation_id: "foreign" }], "response_identity_mismatch"],
     [[{ ...handoff, error: { message: "SECRET_ERROR" } }], "response_upstream_error"],
     [[handoff, { type: "error" }], "response_upstream_error"],
-    [[handoff, { type: "future_protocol" }], "response_event_unsupported"],
+    [[handoff, { type: "future_protocol", end_turn: true }], "response_event_unsupported"],
     [[handoff, "[DONE]", { type: "message_stream_complete" }], "response_after_termination"],
   ] as const) {
     const result = project([...begin(), ...extra]).result();
@@ -390,7 +390,7 @@ test("completed descendant final supersedes an unfinished nonterminal commentary
 });
 
 test("semantic failure does not erase observed termination or mask later identity/server failures", () => {
-  const unknown = { type: "unknown-control", payload: "not-authorized" };
+  const unknown = { type: "unknown-control", payload: "not-authorized", status: "failed" };
   const source = project([...begin(), unknown, ...end()]);
   expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported" });
   expect(source.facts()).toMatchObject({ done: false, streamComplete: false, observedDone: true, observedStreamComplete: true });
@@ -407,4 +407,105 @@ test("semantic failure does not erase observed termination or mask later identit
   }
   expect(project([...begin(), unknown, ...end(), { v: "late" }]).result())
     .toEqual({ state: "rejected", reason: "response_after_termination" });
+});
+
+const answer = (text: string) => ({ p: "/message/content/parts/0", o: "append", v: text });
+const toast = { type: "toast", level: "warning", message: "Presentation only", toast_id: null };
+const presentation = [{ type: "perf_stats" }, toast,
+  { type: "client_delight_effect", version: 1, id: "effect", effect_id: "confetti", asset_path: "/effects/confetti.json",
+    conversation_id: binding.conversationId, assistant_message_id: "answer-current" },
+  { type: "user_signal_metadata", conversation_id: binding.conversationId, message_id: "answer-current",
+    entry: { name: "signal", version: 1, payload: {} } },
+  { type: "instant_answer_debug", conversation_id: binding.conversationId, payload: {} }];
+const named = (event: string, value: unknown) => Buffer.from(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`);
+function projectBuffers(buffers: Buffer[]) {
+  const source = new ChatGptResponseSource(binding);
+  for (const bytes of buffers) source.push(bytes);
+  source.finish(); return source;
+}
+
+test("official presentation notifications neither change, select nor block a complete answer", () => {
+  // Build 67419903 dispatches these before the delta cursor; an inherited path survives them.
+  for (const chunk of [1, 17, 4096]) {
+    const source = project([...begin(), presentation[0], answer("A"), ...presentation.slice(1), { v: "B" }, ...end()], chunk);
+    expect(source.result()).toEqual({ state: "complete", text: "AB", messageId: "answer-current", conversationId: binding.conversationId });
+    expect(source.facts()).toMatchObject({ ignoredNotifications: {}, unrecognizedEvents: {}, notifications:
+      { perf_stats: 1, toast: 1, client_delight_effect: 1, user_signal_metadata: 1, instant_answer_debug: 1 } });
+  }
+  // The official client ignores an invalid presentation payload; so does the projection.
+  const invalid = project([...begin(), { ...toast, level: "info" }, answer("Answer"), ...end()]);
+  expect(invalid.result()).toMatchObject({ state: "complete", text: "Answer" });
+  expect(invalid.facts().ignoredNotifications).toEqual({ toast: 1 });
+  const ping = projectBuffers([wire(begin()), named("ping", {}), wire([answer("Answer"), ...end()])]);
+  expect(ping.result()).toMatchObject({ state: "complete", text: "Answer" });
+});
+
+test("a notification name or ping cannot conceal a delta, selection or terminal field", () => {
+  for (const concealed of [{ ...toast, v: "hidden" }, { ...toast, end_turn: true }, { type: "perf_stats", p: "/message/status", o: "replace", v: "x" },
+    { type: "perf_stats", status: "finished_successfully" }]) {
+    const result = project([...begin(), answer("Answer"), concealed, ...end()]).result();
+    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
+    expect(responseSourceBlocksFallback(result)).toBeTrue();
+  }
+  for (const value of [{ type: "toast", level: "warning", message: "x" }, { v: "hidden" }]) {
+    const result = projectBuffers([wire(begin()), named("ping", value), wire([answer("Answer"), ...end()])]).result();
+    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
+  }
+});
+
+test("content reference patches reach the bound public message before content projection", () => {
+  const code = { type: "client_defined_widget", category: "code_block", start_idx: 4, end_idx: 8, matched_text: "CODE",
+    data: { widget_type: "code_block", content: "print(1)", language: "py" } };
+  const patch = (overrides = {}) => ({ type: "content_references_patch", message_id: "answer-current", content_references: [code], ...overrides });
+  expect(project([...begin(), answer("Run CODE now"), patch(), ...end()]).result())
+    .toMatchObject({ state: "complete", text: "Run ```py\nprint(1)\n``` now" });
+  // An unsupported reference defers to DOM validation; replace removes it again.
+  const unsupported = patch({ content_references: [{ type: "url", url: "https://example.test" }] });
+  const deferred = project([...begin(), answer("Run CODE now"), unsupported, ...end()]).result();
+  expect(deferred).toMatchObject({ state: "rejected", reason: "response_references_unsupported", kind: "unsupported" });
+  expect(project([...begin(), answer("Plain"), unsupported, patch({ op: "replace", content_references: [] }), ...end()]).result())
+    .toMatchObject({ state: "complete", text: "Plain" });
+  // Another or unknown message is not this answer.
+  expect(project([...begin(), answer("Plain"), patch({ message_id: "other", content_references: [{ type: "url" }] }), ...end()]).result())
+    .toMatchObject({ state: "complete", text: "Plain" });
+  for (const malformed of [patch({ op: "remove" }), patch({ content_references: ["x"] }), patch({ message_id: "" }), patch({ v: "hidden" })]) {
+    const result = project([...begin(), answer("Plain"), malformed, ...end()]).result();
+    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
+    expect(responseSourceBlocksFallback(result)).toBeTrue();
+  }
+});
+
+test("writing-block patches and unknown presentation events defer the answer to DOM validation", () => {
+  const writing = { type: "writing_blocks_metadata_patch", message_id: "answer-current", writing_blocks: { draft: { content: "x", index: 0 } } };
+  for (const [event, reason] of [[writing, "response_writing_blocks_unsupported"],
+    [{ type: "future_effect", payload: { private: "not projected" } }, "response_event_unrecognized"],
+    [{ type: "Odd Type!", id: "x", message_id: "answer-current", conversation_id: binding.conversationId }, "response_event_unrecognized"]] as const) {
+    const source = project([...begin(), answer("Answer"), event, ...end()]);
+    expect(source.result()).toEqual({ state: "rejected", reason, kind: "unsupported" });
+    expect(responseSourceBlocksFallback(source.result())).toBeFalse();
+    expect(source.lifecycle().state).toBe("generating");
+  }
+  expect(project([...begin(), { type: "future_effect" }, { type: "Odd Type!" }, ...end()]).facts().unrecognizedEvents)
+    .toEqual({ future_effect: 1, other: 1 });
+  // A writing patch for another message does not affect this answer.
+  expect(project([...begin(), answer("Answer"), { ...writing, message_id: "other" }, ...end()]).result())
+    .toMatchObject({ state: "complete", text: "Answer" });
+});
+
+test("deferral to DOM never hides positive failure evidence", () => {
+  const unknown = { type: "future_effect" };
+  for (const [frames, reason] of [
+    [[...begin(), unknown, { message: message({ status: "finished_partial" }) }, "[DONE]"], "response_message_incomplete"],
+    [[...begin(), unknown, { type: "error" }], "response_upstream_error"],
+    [[...begin(), { ...unknown, conversation_id: "foreign" }], "response_identity_mismatch"],
+    ...["status", "end_turn", "is_complete", "finish_details", "op", "input_message"].map(key =>
+      [[...begin(), { ...unknown, [key]: "x" }, ...end()], "response_event_unsupported"]),
+  ] as Array<[unknown[], string]>) {
+    const result = project(frames).result();
+    expect(result).toMatchObject({ state: "rejected", reason });
+    expect(responseSourceBlocksFallback(result)).toBeTrue();
+  }
+  const source = new ChatGptResponseSource(binding);
+  source.push(named("future_event", unknown));
+  expect(source.result()).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
 });
