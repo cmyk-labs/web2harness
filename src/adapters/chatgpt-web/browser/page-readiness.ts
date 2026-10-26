@@ -14,7 +14,7 @@ export function preparationError(code: "chatgpt_composer_unavailable" | "chatgpt
   cause?: unknown): ChatGptWebAdapterError {
   const messages = {
     chatgpt_composer_unavailable: "ChatGPT did not expose a ready message composer. Check the ChatGPT page before retrying.",
-    chatgpt_preparation_timeout: "A ChatGPT page preparation operation timed out. The message was not submitted.",
+    chatgpt_preparation_timeout: "A ChatGPT page preparation operation timed out. ChatGPT did not start generating this message.",
     chatgpt_page_structure_unsupported: "ChatGPT exposed an unsupported or ambiguous message composer.",
     chatgpt_sign_in_required: "ChatGPT requested sign-in. Open sign in in Web2Harness, then retry.",
     chatgpt_session_expired: "The ChatGPT session has expired. Sign in again in Web2Harness.",

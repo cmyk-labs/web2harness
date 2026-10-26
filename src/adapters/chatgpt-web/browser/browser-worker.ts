@@ -1884,7 +1884,7 @@ export class ChatGptBrowserWorker {
       || await control.getAttribute("aria-expanded") !== "false"
       || !await composer.isEditable()) {
       throw chatGptModelControlUnavailableAdapterError(
-        "ChatGPT did not retain the selected effort in its ready composer; the message was not submitted",
+        "ChatGPT did not retain the selected effort in its ready composer; it did not start generating this message",
       );
     }
     if (verifyFamily && mode.uiEffortIndex !== null) {

@@ -285,7 +285,7 @@ The trusted local environment includes the operating-system user account, Codex,
 | --- | --- |
 | Workspace files and command authority | Available only through tools supplied by the active Codex turn, subject to Codex policy |
 | ChatGPT login state | Stored in the private persistent Electron partition and shared by that profile's task views; optional macOS passkey login imports validated state from a dedicated temporary Chrome profile |
-| Task context and attachments | Sent to the selected ChatGPT conversation; this can include instructions, source content, images, tool schemas, arguments, and results |
+| Task context and attachments | Sent to the selected ChatGPT conversation; this can include instructions, source content, images, tool schemas, arguments, and results. After browser automation fills the composer, the website itself may upload the draft through `f/conversation/prepare` before Send (observed on 2026-10-26 in build `67419903`), so a preparation failure that "did not start generating" does not mean the content stayed local |
 | Tunnel runtime key | MCP Bridge credential stored in a private file and referenced by path; not placed in command arguments or generated profile text |
 | Turn capabilities and lifecycle tokens | Separate secrets for connector turn binding and local lifecycle control; never interchangeable |
 | Continuation snapshots and diagnostics | Private local state that can contain task data; raw files are not suitable for public issue reports |

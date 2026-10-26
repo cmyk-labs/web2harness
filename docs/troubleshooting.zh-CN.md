@@ -306,7 +306,7 @@ bun run app
 
 模型快照还记录菜单／owner 关系、临时节点身份、描述引用是否解析到本菜单，以及文档语言类别。日志最多保留八项描述判断及总数／省略数，实际验证仍检查全部描述。`description_unknown` 表示现有描述无法证明所选模型／档位；`selection_mismatch` 表示已观察到的选项、滑块或可识别描述不一致。两者均不能授权发送或降档。模型确认失败时，`browser-failure.private.json` 可保留该次检查的最后可读样本：最多八项描述，每项正文最多512字符、来源引用最多128字符，附截断／省略和观察次序信息。私有样本不进入普通追踪或错误响应，继续受现有失败档案容量约束；没有样本的历史失败仍保持原因未知。
 
-`chatgpt_composer_unavailable`、`chatgpt_page_structure_unsupported` 和 `chatgpt_preparation_timeout` 表示浏览器准备故障，不代表模型容量不足。登录、会话过期和浏览器验证提示分别保留具体错误。通用服务不可用或 HTTP 503 本身不能证明模型过载。
+`chatgpt_composer_unavailable`、`chatgpt_page_structure_unsupported` 和 `chatgpt_preparation_timeout` 表示浏览器准备故障，不代表模型容量不足。这些错误说明 ChatGPT 尚未开始生成，但网页可能已在填入输入框时上传了草稿。登录、会话过期和浏览器验证提示分别保留具体错误。通用服务不可用或 HTTP 503 本身不能证明模型过载。
 
 文档仍在加载时出现登录提示，就绪检查会在原截止时间内继续等待；只要登录提示仍存在，就不会放行可编辑输入框。完整加载的登录页仍报 `chatgpt_sign_in_required`，该处理不会恢复认证。此前主页已登录的观察可能过时；应核对当前任务页面，恢复 DEV 验收前在独立 DEV 配置中完成登录。
 
