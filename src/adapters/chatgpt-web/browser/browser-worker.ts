@@ -68,6 +68,7 @@ import {
   CHATGPT_MODEL_CONTROL_SETTLE_MS,
   CHATGPT_STOP_BUTTON_SELECTOR,
   CHATGPT_SEND_BUTTON_SELECTOR,
+  CHATGPT_SESSION_EXPIRED_PATTERN,
   CHATGPT_USER_TURN_SELECTOR,
   activateChatGptEffortMenu,
   closeChatGptEffortMenu,
@@ -838,7 +839,7 @@ const chatGptSubscriptionFailureAlert = (page: Page): Locator => page
 
 const chatGptExpiredSessionAlert = (page: Page): Locator => page
   .locator('[role="alert"], [role="dialog"]')
-  .filter({ hasText: /Your session has expired|你的工作階段已過期|您的工作階段已過期|你的会话已过期|您的会话已过期/i })
+  .filter({ hasText: CHATGPT_SESSION_EXPIRED_PATTERN })
   .last();
 
 export async function throwIfChatGptSessionFailureAlert(page: Page): Promise<void> {

@@ -1,5 +1,6 @@
 import type { Locator, Page } from "playwright-core";
-import { CHATGPT_COMPOSER_SELECTOR, CHATGPT_USER_TURN_SELECTOR, CHATGPT_ASSISTANT_TURN_SELECTOR, CHATGPT_STOP_BUTTON_SELECTOR } from "../../../browser/session";
+import { CHATGPT_COMPOSER_SELECTOR, CHATGPT_USER_TURN_SELECTOR, CHATGPT_ASSISTANT_TURN_SELECTOR, CHATGPT_STOP_BUTTON_SELECTOR,
+  CHATGPT_SIGN_IN_PATTERN, CHATGPT_SESSION_EXPIRED_PATTERN } from "../../../browser/session";
 import { ChatGptWebAdapterError } from "../adapter-error";
 import type { ChatGptExternalTurnProgressSnapshot } from "../tools/turn-progress";
 import { ChatGptBrowserObservationTimeoutError, withChatGptBrowserObservationTimeout } from "./turn-observation";
@@ -45,7 +46,8 @@ const pendingReadinessObservations = new WeakMap<Page, Promise<ChatGptReadinessS
 function observeChatGptReadiness(page: Page): Promise<ChatGptReadinessSnapshot> {
   const pending = pendingReadinessObservations.get(page);
   if (pending) return pending;
-  const operation = page.evaluate(({ composer, user, assistant, stop }) => {
+  const operation = page.evaluate(({ composer, user, assistant, stop, signInPattern, expiredPattern }) => {
+    const signInText = new RegExp(signInPattern, "i"), expiredText = new RegExp(expiredPattern, "i");
     const visible = (e: Element) => {
       const style = getComputedStyle(e); const rect = e.getBoundingClientRect();
       return e.isConnected && style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0"
@@ -63,13 +65,14 @@ function observeChatGptReadiness(page: Page): Promise<ChatGptReadinessSnapshot> 
         : first instanceof HTMLElement && first.isContentEditable),
       userTurns: all(user).length, assistantTurns: all(assistant).length, stopButtons: all(stop).length,
       unknownEditors: all('textarea, [contenteditable="true"]').filter(e => !e.matches(composer)).length,
-      signIn: all('button, a, [role="button"]').some(e => /^(Log in|Sign in|登录|登入|登錄)$/i.test((e.textContent ?? "").trim())),
-      expired: alertMatches(/Your session has expired|你的工作階段已過期|您的工作階段已過期|你的会话已过期|您的会话已过期/i),
+      signIn: all('button, a, [role="button"]').some(e => signInText.test((e.textContent ?? "").trim())),
+      expired: alertMatches(expiredText),
       verification: all('#challenge-stage, #challenge-form, iframe[src*="challenges.cloudflare.com"]').length > 0,
       subscriptionFailure: alertMatches(/Failed to load subscription/i),
     };
   }, { composer: CHATGPT_COMPOSER_SELECTOR, user: CHATGPT_USER_TURN_SELECTOR,
-    assistant: CHATGPT_ASSISTANT_TURN_SELECTOR, stop: CHATGPT_STOP_BUTTON_SELECTOR });
+    assistant: CHATGPT_ASSISTANT_TURN_SELECTOR, stop: CHATGPT_STOP_BUTTON_SELECTOR,
+    signInPattern: CHATGPT_SIGN_IN_PATTERN.source, expiredPattern: CHATGPT_SESSION_EXPIRED_PATTERN.source });
   pendingReadinessObservations.set(page, operation);
   const settled = () => {
     if (pendingReadinessObservations.get(page) === operation) pendingReadinessObservations.delete(page);

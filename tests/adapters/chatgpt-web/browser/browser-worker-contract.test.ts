@@ -2915,7 +2915,8 @@ test("a failed subscription fetch is retryable and does not falsely invalidate C
 
 test.each([
   "Your session has expired. Please log in again to continue using the app. Log in",
-  "你的工作階段已過期 請重新登入以繼續使用應用程式。 登入",
+  // Simplified Chinese title in web build 67419903 (2026-10-26), followed by the earlier wording.
+  "登录会话已过期 请重新登录以继续使用应用 登录",
   "您的会话已过期 请重新登录以继续使用该应用。 登录",
 ])("an expired ChatGPT session returns a non-retryable authentication failure: %s", async alertText => {
   const fixture = dialogPage(alertText);

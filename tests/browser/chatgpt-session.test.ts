@@ -5,6 +5,8 @@ import {
   CHATGPT_EFFORT_CONTROL_SELECTOR,
   CHATGPT_EFFORT_MENU_SELECTOR,
   CHATGPT_EFFORT_SLIDER_CONTAINER_SELECTOR,
+  CHATGPT_SESSION_EXPIRED_PATTERN,
+  CHATGPT_SIGN_IN_PATTERN,
   activateChatGptEffortMenu,
   closeChatGptEffortMenu,
   assertNewChatPage,
@@ -78,6 +80,18 @@ test("saved chats start empty and cannot reuse an arbitrary conversation or a Te
     url = "https://chatgpt.com/c/previous-task";
     await expect(assertNewChatPage(page, saved)).rejects.toThrow("requested new");
   }
+});
+
+test("sign-in and expired-session text match English and Simplified Chinese after crossing into the page", () => {
+  // Readiness rebuilds both patterns from their source inside the page.
+  const signIn = new RegExp(CHATGPT_SIGN_IN_PATTERN.source, "i");
+  const expired = new RegExp(CHATGPT_SESSION_EXPIRED_PATTERN.source, "i");
+  for (const label of ["Log in", "log in", "Sign in", "登录"]) expect(signIn.test(label)).toBe(true);
+  for (const label of ["Log in with Apple", "登录会话已过期"]) expect(signIn.test(label)).toBe(false);
+  for (const title of ["Your session has expired", "登录会话已过期", "您的会话已过期", "你的会话已过期"]) {
+    expect(expired.test(`${title} 请重新登录以继续使用应用`)).toBe(true);
+  }
+  expect(expired.test("Session settings")).toBe(false);
 });
 
 test("composer and effort selectors exclude unrelated editable fields and menu buttons", () => {

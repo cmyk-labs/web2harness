@@ -117,7 +117,11 @@ export async function readChatGptModelSnapshot(slider: Locator) {
 
 /** Resolve only inside the verified composer's form; multiple submitters are an error. */
 export const CHATGPT_SEND_BUTTON_SELECTOR = '[data-testid="send-button"], button[type="submit"]';
-export const CHATGPT_STOP_BUTTON_SELECTOR = '[data-testid="stop-button"], form[data-chatgpt-composer] button[type="button"]:is([aria-label="Stop"], [aria-label="停止"])';
+// The product supports English and Simplified Chinese ChatGPT interfaces only. Web build 67419903
+// (2026-10-26) titles the zh-CN expired-session dialog "登录会话已过期"; earlier zh-CN wording stays recognized.
+export const CHATGPT_SIGN_IN_PATTERN = /^(?:Log in|Sign in|登录)$/i;
+export const CHATGPT_SESSION_EXPIRED_PATTERN = /Your session has expired|登录会话已过期|你的会话已过期|您的会话已过期/i;
+export const CHATGPT_STOP_BUTTON_SELECTOR ='[data-testid="stop-button"], form[data-chatgpt-composer] button[type="button"]:is([aria-label="Stop"], [aria-label="停止"])';
 // The new footer is shared with user messages. Response extraction additionally requires
 // this control to FOLLOW the last assistant answer, excluding the user's earlier footer.
 export const CHATGPT_COMPLETION_ACTION_SELECTOR = 'button[data-testid="copy-turn-action-button"], [data-turn-key] .turn-action-controls button';
