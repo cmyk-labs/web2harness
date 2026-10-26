@@ -125,6 +125,10 @@ export class ChatGptResponseStream {
         // an already-bound message identity; route/frame/conversation alone are insufficient.
         if (event.request.url === "https://chatgpt.com/backend-api/f/conversation/resume"
           && this.requestId && this.transportFailed && this.source && !this.invalid) {
+          // A known handoff moved generation outside this source. Observe neither that
+          // transport nor a new snapshot as an interruption-resume of the initial SSE.
+          const result = this.source.result();
+          if (result.state === "rejected" && result.reason === "response_stream_handoff") return;
           if (this.source.lifecycle().state === "complete") return;
           try { this.source.beginTransport(); }
           catch {
@@ -245,7 +249,8 @@ export class ChatGptResponseStream {
       const facts = this.source?.facts();
       // A late site fetch cancellation after application termination is normal. Observation
       // termination is independent of successful body projection (e.g. unknown event forms).
-      if (failed && (!facts?.observedDone || !facts.observedStreamComplete)) this.unavailable ??= "response_transport_incomplete";
+      const handedOff = projection?.state === "rejected" && projection.reason === "response_stream_handoff";
+      if (failed && !handedOff && (!facts?.observedDone || !facts.observedStreamComplete)) this.unavailable ??= "response_transport_incomplete";
     } catch {
       if (generation === this.generation && requestId === this.requestId) this.unavailable ??= "response_body_unavailable";
     } finally {

@@ -78,6 +78,72 @@ test("input acknowledgement hydrates the initial user snapshot without permittin
     .toMatchObject({ state: "rejected", reason: "response_identity_mismatch" });
 });
 
+const handoff = { type: "stream_handoff", conversation_id: binding.conversationId, turn_exchange_id: "exchange-current",
+  options: [{ type: "resume_sse_endpoint", topic_id: "turn-topic" }, { type: "subscribe_ws_topic", topic_id: "turn-topic" }] };
+test("observed Pro handoff delegates only to independent answer validation, never completes from SSE", () => {
+  // Authenticated DEV 2026-10-22: the initial stream hands off to a site-owned WebSocket.
+  // It can do so before even the input snapshot. DONE ends that HTTP stream, not generation.
+  for (const prefix of [["v1"], begin()]) for (const chunk of [1, 17, 4096]) {
+    for (const suffix of [[], ["[DONE]"], ...prefix.length > 1 ? [end()] : []]) {
+      const source = project([...prefix, handoff, ...suffix], chunk);
+      expect(source.result()).toEqual({ state: "rejected", reason: "response_stream_handoff", kind: "unsupported" });
+      expect(responseSourceBlocksFallback(source.result())).toBeFalse();
+      expect(["unknown", "generating"]).toContain(source.lifecycle().state);
+    }
+  }
+  // Even a stale public candidate cannot be committed as the handed-off answer.
+  const source = project([...begin(), { p: "/message/content/parts/0", o: "append", v: "draft" }, handoff, ...end()]);
+  expect(source.result().state).toBe("rejected");
+  for (const incomplete of [{ status: "finished_partial" }, { end_turn: true },
+    { metadata: { parent_id: user.id, is_complete: false } },
+    { metadata: { parent_id: user.id, finish_details: { type: "length" } } }]) {
+    const rejected = project(["v1", { type: "input_message", input_message: user, conversation_id: binding.conversationId },
+      { message: message(incomplete) }, handoff, "[DONE]"]).result();
+    expect(rejected).toMatchObject({ state: "rejected", reason: "response_message_incomplete" });
+    expect(responseSourceBlocksFallback(rejected)).toBeTrue();
+  }
+});
+
+test("handoff routing may change shape; only the conversation identifies the transfer", () => {
+  // Routing hints belong to the site's own client. Their shape is not a reason to fail the turn.
+  for (const value of [{ ...handoff, turn_exchange_id: "" }, { ...handoff, options: [] },
+    { ...handoff, options: [handoff.options[0], handoff.options[0]] },
+    { ...handoff, options: [handoff.options[0], { ...handoff.options[1], topic_id: "different" }] },
+    { ...handoff, options: [{ type: "future_transport", topic_id: "turn-topic" }] },
+    { ...handoff, options: [...handoff.options, { type: "future_transport" }] }, { ...handoff, routing_hint: { region: "x" } },
+    { type: "stream_handoff", conversation_id: binding.conversationId }]) {
+    const result = project([...begin(), value, ...end()]).result();
+    expect(result).toEqual({ state: "rejected", reason: "response_stream_handoff", kind: "unsupported" });
+    expect(responseSourceBlocksFallback(result)).toBeFalse();
+  }
+});
+
+test("handoff does not mask unknown protocols, concealed mutations, identity conflicts or later errors", () => {
+  for (const event of ["delta", "future_event"]) {
+    const source = new ChatGptResponseSource(binding);
+    source.push(Buffer.from(`event: ${event}\ndata: ${JSON.stringify(handoff)}\n\n`));
+    expect(source.result()).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
+    expect(responseSourceBlocksFallback(source.result())).toBeTrue();
+  }
+  for (const value of [{ ...handoff, type: "future_handoff" }, { ...handoff, message: {} }, { ...handoff, c: 1 }, { ...handoff, status: "finished_successfully" },
+    { ...handoff, metadata: { is_complete: true } }]) {
+    const result = project([...begin(), value, ...end()]).result();
+    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
+    expect(responseSourceBlocksFallback(result)).toBeTrue();
+  }
+  for (const [extra, reason] of [
+    [[{ ...handoff, conversation_id: "foreign" }], "response_identity_mismatch"],
+    [[{ ...handoff, error: { message: "SECRET_ERROR" } }], "response_upstream_error"],
+    [[handoff, { type: "error" }], "response_upstream_error"],
+    [[handoff, { type: "future_protocol" }], "response_event_unsupported"],
+    [[handoff, "[DONE]", { type: "message_stream_complete" }], "response_after_termination"],
+  ] as const) {
+    const result = project([...begin(), ...extra]).result();
+    expect(result).toMatchObject({ state: "rejected", reason });
+    expect(responseSourceBlocksFallback(result)).toBeTrue();
+  }
+});
+
 test("an out-of-band input acknowledgement does not redirect the current assistant delta", () => {
   const source = project(["v1", { p: "", o: "add", v: { message: message(), conversation_id: binding.conversationId } },
     { type: "input_message", input_message: user, conversation_id: binding.conversationId },

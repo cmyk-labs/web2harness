@@ -1,6 +1,6 @@
 import { ServerSentEventDecoder } from "./sse-decoder";
 import { ChatGptResponseEvidence, type ChatGptResponseEvidenceLimits } from "./response-evidence";
-import { ChatGptDeltaCursor, patchResponseValue, isValuelessResponseRemoval } from "./response-protocol";
+import { ChatGptDeltaCursor, patchResponseValue, isValuelessResponseRemoval, isResponseStreamHandoff } from "./response-protocol";
 import { responseContent } from "./response-content";
 import { responseCandidateDiagnostics } from "./response-candidate-diagnostics";
 
@@ -57,6 +57,7 @@ export class ChatGptResponseSource {
   private inputSeen = false;
   private streamComplete = false;
   private done = false;
+  private handedOff = false;
   private observedDone = false;
   private observedStreamComplete = false;
   private observedPath = "";
@@ -120,6 +121,17 @@ export class ChatGptResponseSource {
 
   private completedMessage(savedAncestors?: ReadonlySet<string>): Message | Exclude<ChatGptResponseSourceResult, { state: "complete" }> {
     if (this.failure) return { state: "rejected", reason: this.failure };
+    if (this.handedOff) {
+      // The site's other transport owns subsequent content. Never commit an initial-stream
+      // candidate or mistake its DONE for logical completion. Explicit failures still win.
+      if ([...this.messages.values()].some(m => publicText(m) && (m.complete === false
+        || (m.finishType !== undefined && m.finishType !== "stop")
+        || (m.status !== undefined && m.status !== "in_progress" && m.status !== "finished_successfully")
+        || (m.endTurn === true && m.status !== "finished_successfully")))) {
+        return { state: "rejected", reason: "response_message_incomplete" };
+      }
+      return { state: "rejected", reason: "response_stream_handoff", kind: "unsupported" };
+    }
     if (!this.done || !this.streamComplete) return { state: "collecting" };
     if (!this.inputSeen || !this.conversation) return { state: "rejected", reason: "response_identity_incomplete" };
     if ([...this.messages.values()].some(m => publicText(m) && (m.complete === false
@@ -174,7 +186,8 @@ export class ChatGptResponseSource {
     if (this.completedContent && responseSourceBlocksFallback(this.completedContent)) return { state: "failed" };
     const message = this.completedMessage();
     if ("state" in message) {
-      if (message.state === "rejected") return { state: message.reason === "response_message_incomplete" ? "interrupted" : "failed" };
+      if (message.state === "rejected") return { state: message.reason === "response_stream_handoff"
+        ? this.inputSeen ? "generating" : "unknown" : message.reason === "response_message_incomplete" ? "interrupted" : "failed" };
       if (message.state === "awaiting_final") return { state: "awaiting_final", conversationId: message.conversationId };
       return { state: this.inputSeen ? "generating" : "unknown" };
     }
@@ -311,6 +324,10 @@ export class ChatGptResponseSource {
     this.cursor.select(value);
     this.bindConversation(value.conversation_id);
     if (value.error || value.error_code || value.type === "error") throw new Error("response_upstream_error");
+    if (value.type === "stream_handoff") {
+      if (event !== "message" || !isResponseStreamHandoff(value)) throw Error("response_event_unsupported");
+      this.handedOff = true; return;
+    }
     if (ancillaryTypes.has(value.type)) return;
     // A message marker is not the SSE response boundary. Continue projecting until DONE;
     // result() requires both markers and the final state before any text can be delivered.

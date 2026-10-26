@@ -40,6 +40,35 @@ const namedFrames = (values: unknown[]): Array<{ value: unknown; event: "delta_e
   event: value === "v1" ? "delta_encoding"
     : value && typeof value === "object" && Object.hasOwn(value, "v") ? "delta" : "message" }));
 
+test("Pro handoff evidence preserves classification while withholding routing identifiers", () => {
+  const handoff = { type: "stream_handoff", conversation_id: binding.conversationId, turn_exchange_id: "SECRET_EXCHANGE",
+    options: [{ type: "resume_sse_endpoint", topic_id: "SECRET_TOPIC" }, { type: "subscribe_ws_topic", topic_id: "SECRET_TOPIC" }] };
+  for (const size of [1, 17, 4096]) {
+    const source = captureNamed(namedFrames(["v1", input, handoff, "[DONE]"]), size);
+    const artifact = source.takeEvidence()!;
+    expect(source.result()).toMatchObject({ state: "rejected", kind: "unsupported", reason: "response_stream_handoff" });
+    expect(JSON.stringify(artifact)).not.toContain("SECRET");
+    expect(artifact.summary).toMatchObject({ replayable: true, withheld: 0 });
+    expect(artifact.records[2]).toMatchObject({ kind: "projected", shape: "control", event: "message" });
+    expect(replayChatGptResponseEvidence(artifact, size)).toMatchObject({ state: "replayed", result: source.result() });
+  }
+  // Routing fields may change shape; evidence keeps the classification and drops their values.
+  for (const variant of [{ ...handoff, unknown: "SECRET" }, { ...handoff, options: [{ type: "future", topic_id: "SECRET" }] },
+    { type: "stream_handoff", conversation_id: binding.conversationId, options: "SECRET" }]) {
+    const source = capture(["v1", input, variant, "[DONE]"]), artifact = source.takeEvidence()!;
+    expect(source.result()).toMatchObject({ state: "rejected", kind: "unsupported", reason: "response_stream_handoff" });
+    expect(artifact.summary.replayable).toBeTrue();
+    expect(artifact.records[2]).toMatchObject({ kind: "projected", shape: "control" });
+    expect(JSON.stringify(artifact)).not.toContain("SECRET");
+    expect(replayChatGptResponseEvidence(artifact)).toMatchObject({ state: "replayed", result: source.result() });
+  }
+  // A transfer notice carrying answer semantics is not projected.
+  const concealed = capture(["v1", { ...handoff, v: "SECRET" }, "[DONE]"]).takeEvidence()!;
+  expect(concealed.summary.replayable).toBeFalse();
+  expect(concealed.records[1]).toMatchObject({ kind: "withheld" });
+  expect(JSON.stringify(concealed)).not.toContain("SECRET");
+});
+
 test("non-public text ancestors and patches replay without retaining their bodies", () => {
   const intermediate = message({ id: "intermediate", channel: null, recipient: undefined,
     status: "finished_successfully", end_turn: false,

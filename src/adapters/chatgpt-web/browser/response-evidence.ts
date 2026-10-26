@@ -1,5 +1,5 @@
 import type { ChatGptResponseBinding } from "./response-source";
-import { ChatGptDeltaCursor, isResponseMetadataRemoval, isValuelessResponseRemoval } from "./response-protocol";
+import { ChatGptDeltaCursor, isResponseMetadataRemoval, isValuelessResponseRemoval, isResponseStreamHandoff } from "./response-protocol";
 
 export interface ChatGptResponseEvidenceLimits { maxBytes?: number; maxEvents?: number }
 type ResponseEvidenceEvent = "message" | "delta_encoding" | "delta";
@@ -210,6 +210,17 @@ export class ChatGptResponseEvidence {
     if (v.error || v.error_code || v.type === "error") throw Error();
     this.#cursor.select(v);
     const out: Json = {};
+    if (v.type === "stream_handoff") {
+      if (!isResponseStreamHandoff(v)) throw Error();
+      // Transport routing IDs are unnecessary for replaying the unsupported-source result.
+      // Preserve the bound conversation and known option kinds; drop every other field and
+      // never retain tokens or subscribe to these routes.
+      const option = (value: unknown) => ({ type: object(value) && ["resume_sse_endpoint", "subscribe_ws_topic"].includes(value.type)
+        ? value.type : "other", topic_id: "[redacted]" });
+      return { type: v.type, conversation_id: v.conversation_id,
+        ...Object.hasOwn(v, "turn_exchange_id") ? { turn_exchange_id: "[redacted]" } : {},
+        ...Array.isArray(v.options) ? { options: v.options.map(option) } : {} };
+    }
     if (v.type === "input_message") {
       for (const key of Object.keys(v)) {
         if (key === "type") out.type = v.type;

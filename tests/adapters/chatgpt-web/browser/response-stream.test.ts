@@ -37,6 +37,37 @@ class Session extends EventEmitter {
 }
 const page = (session: Session): any => Object.assign(new EventEmitter(), { context: () => ({ newCDPSession: async () => session }) });
 
+test("Pro transport handoff keeps independent DOM validation available without replay or source completion", async () => {
+  const handoff = { type: "stream_handoff", conversation_id: "current", turn_exchange_id: "exchange",
+    options: [{ type: "resume_sse_endpoint", topic_id: "topic" }, { type: "subscribe_ws_topic", topic_id: "topic" }] };
+  for (const includeInput of [true, false]) for (const failed of [true, false]) {
+    const session = new Session(), source = new ChatGptResponseStream({ captureEvidence: true });
+    await source.attach(page(session)); source.activate("test prompt", "current");
+    session.request(); session.response(); await flush();
+    session.data(wire(["v1", ...includeInput ? [frames[1]] : [], handoff, "[DONE]"]));
+    expect(source.result()).toMatchObject({ state: "rejected", kind: "unsupported", reason: "response_stream_handoff" });
+    await session.complete(failed);
+    expect(source.result()).toMatchObject({ state: "rejected", kind: "unsupported", reason: "response_stream_handoff" });
+    expect(responseSourceBlocksFallback(source.result())).toBeFalse();
+    expect(source.snapshot()).toMatchObject({ matchedRequests: 1, bodyRecoveryAttempted: false, resumed: 0 });
+    session.emit("Network.requestWillBeSent", { frameId: "owned-frame", requestId: "handoff-resume", request: {
+      method: "GET", url: "https://chatgpt.com/backend-api/f/conversation/resume" } });
+    expect(responseSourceBlocksFallback(source.result())).toBeFalse();
+    expect(source.snapshot().resumed).toBe(0);
+    expect(session.calls).not.toContain("Network.getResponseBody");
+    expect(source.lifecycle().state).toBe(includeInput ? "generating" : "unknown");
+    await source.detach();
+  }
+  const session = new Session(), source = new ChatGptResponseStream();
+  await source.attach(page(session)); source.activate("test prompt", "current");
+  session.request(); session.response(); await flush();
+  session.data(wire(["v1", handoff, { error: { message: "failed" } }, "[DONE]"]));
+  await session.complete();
+  expect(source.result()).toMatchObject({ state: "rejected", reason: "response_upstream_error" });
+  expect(responseSourceBlocksFallback(source.result())).toBeTrue();
+  await source.detach();
+});
+
 test("saved readback observes only the bound conversation GET; temporary chats do not read history", async () => {
   for (const [savedChatReadback, route] of [[false, "conversation"], [true, "conversation"],
     [false, "conversations"], [true, "conversations"]] as const) {

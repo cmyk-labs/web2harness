@@ -1,3 +1,24 @@
+export interface ResponseStreamHandoff {
+  type: "stream_handoff";
+  conversation_id: string;
+}
+
+// A transfer notice must not carry message, delta, selection or terminal semantics.
+const handoffSemanticKeys = new Set(["message", "input_message", "v", "p", "o", "c", "op",
+  "status", "end_turn", "is_complete", "finish_details", "content", "metadata"]);
+
+/** Pro transport transfer observed in authenticated DEV (2026-10-22). The initial HTTP stream
+ * is no longer a complete answer source. Identity is the bound conversation (checked by the
+ * caller). Exchange IDs, topics and transport options are routing hints for the site's own
+ * client that may change shape; they are neither required nor used. A transfer authorizes
+ * neither a new request nor completion; the independent DOM validator must finish.
+ */
+export function isResponseStreamHandoff(value: Record<string, unknown>): value is Record<string, unknown> & ResponseStreamHandoff {
+  return value.type === "stream_handoff" && typeof value.conversation_id === "string"
+    && value.conversation_id.length > 0 && value.conversation_id.length <= 256
+    && !Object.keys(value).some(key => handoffSemanticKeys.has(key));
+}
+
 const removableMetadataPaths = new Set(["citations", "content_references", "model_dil_v2", "is_complete", "finish_details"]
   .map(key => `/message/metadata/${key}`));
 export function isResponseMetadataRemoval(path: unknown, operation: unknown): boolean {
