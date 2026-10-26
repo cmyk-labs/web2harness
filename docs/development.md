@@ -162,7 +162,7 @@ On About, reserve stable scrollbar space so expanding or collapsing **How it wor
 
 Electron preparation uses `bun run launcher/scripts/dev.cjs --prepare` before test deadlines begin. It may download the pinned dependency on first use, but starts no application, helper, or server. Preparation failure stops verification before tests.
 
-The core command runs `bun test ./tests`, restricting recursive discovery to the maintained core test tree. Desktop tests use `launcher/scripts/test.cjs`, which recursively collects only `.test.cjs` files under `launcher/tests/` and passes that list to Node. These entry points do not scan generated packages, evidence directories, or other source copies. Keep new tests in the matching responsibility group without merging the Bun and Node execution boundaries.
+The core command runs `bun test --preload ./tests/fixtures/license-preload.ts ./tests`, preparing an isolated test license and restricting recursive discovery to the maintained core test tree. The same preload drops runtime diagnostic records and `[chatgpt-web]` operational logs from the default console so failures stay visible; tests that assert on them still capture every call, and `WEB2HARNESS_TEST_DIAGNOSTICS=1` prints them. Desktop tests use `launcher/scripts/test.cjs`, which recursively collects only `.test.cjs` files under `launcher/tests/` and passes that list to Node. These entry points do not scan generated packages, evidence directories, or other source copies. Keep new tests in the matching responsibility group without merging the Bun and Node execution boundaries.
 
 Use explicit relative paths for focused Bun tests:
 

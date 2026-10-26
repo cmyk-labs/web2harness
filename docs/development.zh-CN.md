@@ -162,7 +162,7 @@ bun run check-version
 
 Electron依赖通过 `bun run launcher/scripts/dev.cjs --prepare` 在测试计时开始前准备。首次使用时可能下载锁定的依赖，但不启动应用、辅助进程或服务；准备失败会在测试前停止验证。
 
-核心命令执行 `bun test ./tests`，递归发现范围限定在持续维护的核心测试树。桌面测试通过 `launcher/scripts/test.cjs`，只递归收集 `launcher/tests/` 下的 `.test.cjs` 文件，再将清单交给 Node。这些入口不扫描生成包、证据目录或其他源码副本。新增测试放入对应职责分组，保留 Bun 与 Node 各自的执行边界。
+核心命令执行 `bun test --preload ./tests/fixtures/license-preload.ts ./tests`，准备独立测试许可证，并将递归发现范围限定在持续维护的核心测试树。同一 preload 会从默认控制台过滤运行时诊断记录和 `[chatgpt-web]` 运行日志，避免淹没失败信息；需要断言这些输出的测试仍能捕获全部调用，设置 `WEB2HARNESS_TEST_DIAGNOSTICS=1` 可恢复打印。桌面测试通过 `launcher/scripts/test.cjs`，只递归收集 `launcher/tests/` 下的 `.test.cjs` 文件，再将清单交给 Node。这些入口不扫描生成包、证据目录或其他源码副本。新增测试放入对应职责分组，保留 Bun 与 Node 各自的执行边界。
 
 专项 Bun 测试使用明确的相对路径：
 
