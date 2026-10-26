@@ -78,7 +78,7 @@ class RequestQueue {
   async whileIdle(operation) {
     await this.serial(() => {
       const snapshot = this.snapshot();
-      if (this.admissionBlocked || snapshot.active || snapshot.waiting) {
+      if (this.shuttingDown || this.admissionBlocked || snapshot.active || snapshot.waiting) {
         throw new Error("Retry when tasks are idle (no active or queued tasks) / 请等待执行与排队任务结束后重试");
       }
       this.admissionBlocked = true;
@@ -115,6 +115,7 @@ class RequestQueue {
     if (!input || typeof input !== "object") throw new Error("Invalid queue request");
     let result;
     if (action === "enqueue") {
+      if (this.shuttingDown) throw Object.assign(new Error("Launcher is shutting down / 应用正在退出"), { code: "queue_shutting_down" });
       if (this.admissionBlocked) throw Object.assign(new Error("Context budgets are being updated / 正在更新上下文预算，请稍后重试"), { code: "queue_configuration_busy" });
       if (!Number.isSafeInteger(input.pid) || input.pid < 1 || !/^[A-Za-z0-9_-]{6,128}$/.test(input.traceId)) throw new Error("Invalid queue owner");
       if (!/^[a-f0-9]{64}$/.test(input.job?.id)) throw new Error("Invalid request identity");
@@ -207,6 +208,18 @@ class RequestQueue {
     } else throw new Error("Invalid queue operation");
     await this.persist(); return this.snapshot();
   }); }
+  /** Shutdown admission: new requests are rejected while existing ones can still settle. */
+  beginShutdown() { this.shuttingDown = true; }
+  /** Retryable final closure; refuses while a browser resource is still owned by a request. */
+  async finishShutdown() {
+    await this.serial(async () => {
+      if ([...this.owners.values()].some(owner => this.hasResource(owner.traceId))) throw new Error("Browser resources have not been released");
+      this.core.close();
+      for (const job of this.core.active()) this.core.settle(job.id, this.core.lease(job.id), "cancelled", "launcher_shutdown");
+      await this.persist();
+    });
+    clearInterval(this.timer);
+  }
   async close() { clearInterval(this.timer); return this.serial(async () => { this.core.close(); await this.persist(); }); }
 }
 module.exports = { RequestQueue };

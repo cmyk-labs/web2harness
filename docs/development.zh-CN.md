@@ -137,7 +137,7 @@ bun run check-version
 
 欢迎与准备界面使用居中内容列，短窗口允许滚动。工作区及产品授权内容左对齐，页面标题24px、正文14px、控件36px、左右边距32px。应用铺满窗口，小窗口保留基于1120×720的缩小适配，缩放上限100%，大窗口增加可用空间而不放大控件。侧栏保持252逻辑像素宽并保留用户的展开/收起选择。普通内容最多扩展至1200px，偏好内容保持960px上限，日志、队列及浏览器使用可用区域。“关于”简介跟随产品信息区域宽度自然换行，不另设段落宽度上限。所有工作区页面共用窗口标题栏和拖拽区域；浏览器标签栏及地址操作栏位于其下，网页填满剩余区域。调整尺寸或切换侧栏后，按网页容器的实测尺寸设置原生浏览器边界。系统缩放与工作区限制仍由原生窗口处理。概览使用步骤流程图保持展开；关于和已激活的授权管理先显示简要信息，补充说明及授权更新表单按需打开。未授权时各栏目保留浏览，偏好设置和运行参数支持本地保存，受保护操作同时由后台校验。
 
-界面变更须检查中英文、宽窄窗口、长内容、错误和禁用状态，以及键盘焦点、隐藏导航和系统减少动效设置。运行 `node launcher/scripts/smoke-workspace.mjs` 可通过独立浏览器和模拟 IPC 验证界面；用 `WORKSPACE_SMOKE_OUTPUT` 指定本次证据目录。仅队列显示/筛选变更可设置 `WORKSPACE_SMOKE_SCOPE=queue`，由共享界面连接隔离的真实队列宿主，在一次流程中覆盖双语、空列表/历史/活动任务、模型搜索、分页、错误和窄窗口。截图须在页面切换和侧栏动画结束后采集。这类检查不代表真实 ChatGPT、原生嵌入浏览器或安装器验收。
+界面变更须检查中英文、宽窄窗口、长内容、错误和禁用状态，以及键盘焦点、隐藏导航和系统减少动效设置。运行 `node launcher/scripts/smoke-workspace.mjs` 可通过独立浏览器和模拟 IPC 验证界面；用 `WORKSPACE_SMOKE_OUTPUT` 指定本次证据目录。仅队列显示/筛选变更可设置 `WORKSPACE_SMOKE_SCOPE=queue`，由共享界面连接隔离的真实队列宿主，在一次流程中覆盖双语、空列表/历史/活动任务、模型搜索、分页、错误和窄窗口。`WORKSPACE_SMOKE_SCOPE=shutdown` 在窄窗口中检查双语的退出进度、失败恢复、诊断导出和两步确认的强制退出。截图须在页面切换和侧栏动画结束后采集。这类检查不代表真实 ChatGPT、原生嵌入浏览器或安装器验收。
 
 关于页正文预留固定滚动条空间，使展开或收起**工作原理**时介绍宽度和换行保持稳定。使用原生展示夹具核对；无界面浏览器可能无法复现桌面滚动条的占宽。
 
@@ -150,7 +150,7 @@ bun run check-version
 | `bun run check-version` | 版本、Bun 固定版本、发布身份和必要元数据的一致性。 |
 | `bun run typecheck` | 核心 TypeScript。 |
 | `bun run test` | `./tests` 下的核心测试。 |
-| `bun run launcher:typecheck` | 启动器 TypeScript。 |
+| `bun run launcher:typecheck` | 启动器 TypeScript，以及分阶段退出协调器的 CommonJS 类型契约（`tsconfig.electron.json`）；其他 Electron CommonJS 模块仍需行为测试与审核。 |
 | `bun run launcher:test` | Node 测试运行器中的启动器夹具。 |
 | `bun run audit` / `bun run launcher:audit` | 根目录与启动器依赖安全公告。 |
 | `bun run build` | 在 `dist/runtime` 构建可迁移运行时包。 |

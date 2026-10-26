@@ -90,6 +90,10 @@ If the launcher reports that it restored the previous Codex route after runtime 
 
 <a id="codex-routing-and-catalog"></a>
 
+### Quit fails after shutdown has begun
+
+The recovery screen identifies the failed stage. New work stays blocked because some resources may already be closed. Use **Retry quitting** to resume the unfinished stage, or export diagnostics. A `forced-partial` runtime result does not establish a clean stop. If retrying keeps failing, **Force quit** (confirmed separately) releases remaining owned resources on a best-effort basis and exits; check for leftover Web2Harness processes afterwards. Do not remove session or queue files to dismiss the error. A preflight rejection, before teardown starts, leaves the workspace available. `launcher.quit_stage_completed` and `launcher.quit_failed` events include `durationMs` to locate a slow stage.
+
 ## Codex routing and model catalog
 
 ### Web models are absent, or the catalog stays unverified

@@ -26,6 +26,7 @@ export const installWorkspaceFixture = ()=>{
   if(snapshot.startup.status!=='ready'&&document.querySelector('.app-shell,.onboarding'))window.__fixture.prematureContent=true;
  }).observe(document,{childList:true,subtree:true});
  window.__fixture.emitUpdate=update=>{snapshot.update=update;listeners.onUpdateState?.(structuredClone(update))};
+ window.__fixture.emitShutdown=shutdown=>{snapshot.shutdown=shutdown;listeners.onShutdownState?.(structuredClone(shutdown))};
  const patch=delta=>{Object.assign(state,delta);listeners.onStateChanged?.({...state});return {...state}};
  Object.assign(window.__fixture,{patch,emitOperation:operation=>listeners.onOperation?.(operation)});
  const success=()=>{if(window.__fixture.failApply)throw new Error('Fixture setup failed')};
@@ -82,6 +83,8 @@ export const installWorkspaceFixture = ()=>{
    const starts=window.__fixture.logStarts??=[0];if(!starts.includes(next))starts.push(next);
    return {records,total:filtered.length,offset,cursor:String(offset),nextCursor:next<filtered.length?String(next):null,previousCursor:offset?String(starts[starts.indexOf(offset)-1]??0):null,available:{start:all[0]?.at??null,end:all.at(-1)?.at??null},partial:false};
  },
+ quit:async()=>{window.__fixture.calls.push(['quit']);if(window.__fixture.failQuit)return {ok:false,message:'Fixture quit failure'};window.__fixture.emitShutdown({status:'stopping',stage:'session',admissionClosed:true});return {ok:true}},
+ forceQuit:async()=>{window.__fixture.calls.push(['forceQuit']);window.__fixture.emitShutdown({status:'exited',stage:'exit',admissionClosed:true});return {ok:true}},
  exportLogs:async(range)=>{window.__fixture.calls.push(['exportLogs',range]);if(window.__fixture.failExport)throw new Error('Fixture export error');return window.__fixture.cancelExport?null:{path:'fixture-diagnostics.zip',partial:window.__fixture.partialExport??false,recordCount:2}},
  getLimits:async()=>({...{enabled:true,trackingSince:null,checkedAt:null,plan:null,totalMessages:0,unknownProMessages:0,incomplete:false,gapAt:null,models:["gpt-6-pro","gpt-5.6-pro","gpt-6-sol","gpt-5.6-sol"].map(model=>({model,last24Hours:0,last7Days:0})),windows:[]},...window.__fixture.usage}),
  setSidebarState:async ({open,width})=>patch({sidebarOpen:open,sidebarWidth:width}),

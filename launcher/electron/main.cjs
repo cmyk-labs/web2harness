@@ -27,6 +27,7 @@ const { createBrowserCheckController } = require("./browser/browser-check-contro
 const { requestBrowserInputOverride } = require("./browser/browser-input-override.cjs");
 const { BrowserControlServer } = require("./control-server.cjs");
 const { RequestQueue } = require("./runtime/request-queue.cjs");
+const { createQuitCoordinator } = require("./runtime/quit-coordinator.cjs");
 const { currentMcpScope } = require("../shared/mcp-scope.cjs");
 const { createQueueSettingsSaver } = require("./runtime/queue-settings.cjs");
 const { createPendingSettings } = require("./runtime/pending-settings.cjs");
@@ -132,7 +133,6 @@ let browserControl = null;
 let runtimeSupervisor = null;
 let tray = null;
 let quitting = false;
-let shutdownInProgress = false;
 let exitCommitted = false;
 let browserChecks = null;
 let cdpPort = 0;
@@ -433,8 +433,9 @@ function createWindow({ logger, stateStore, windowStatePath, startHidden }) {
     return { action: "deny" };
   });
   window.on("close", (event) => {
-    if (quitting) return;
+    if (exitCommitted) return;
     event.preventDefault();
+    if (quitting) { void requestQuit(); return; }
     if (stateStore.read().keepRunningOnClose && tray) window.hide();
     else void requestQuit();
   });
@@ -516,8 +517,11 @@ function syncFreshConversationPreference(stateStore, config) {
 function registerIpc({ logger, stateStore }) {
   const handle = (channel, handler) => registerLoggedIpc(ipcMain, logger, channel, guardLicensedIpc(licenseController, channel, async (...args) => {
     startup.assertAvailable(channel);
+    if (channel !== "launcher:browser-surface-active" || args[1] !== false) quitCoordinator.assertAvailable(channel);
     return handler(...args);
   }));
+  handle("launcher:quit", () => requestQuit());
+  handle("launcher:force-quit", () => quitCoordinator.forceQuit());
   handle("launcher:license-status", () => licenseController.status());
   handle("launcher:license-import", (_event, code) => licenseController.import(code));
   handle("launcher:retry-startup", () => {
@@ -529,9 +533,9 @@ function registerIpc({ logger, stateStore }) {
     app.relaunch({ args: process.argv.slice(1).filter(argument => argument !== "--hidden") });
     app.exit(1);
   });
-  handle("launcher:workspace-status", () => runtimeHost && startup.snapshot().status === "ready" ? workspaceStatus(runtimeHost) : ({
+  handle("launcher:workspace-status", () => !quitting && runtimeHost && startup.snapshot().status === "ready" ? workspaceStatus(runtimeHost) : ({
     configured: false, mode: null, interactionMode: stateStore.read().browserInteractionMode,
-    runtimeStatus: startup.snapshot().status, capabilities: null,
+    runtimeStatus: quitting ? (quitCoordinator.snapshot().status === "failed" ? "failed" : "stopping") : startup.snapshot().status, capabilities: null,
     credentials: { automatic: false, manual: false },
   }));
   handle("launcher:choose-runtime-key-file", async () => {
@@ -552,7 +556,8 @@ function registerIpc({ logger, stateStore }) {
       userData: launcherUserData,
     },
     startup: startup.snapshot(),
-    state: browserHost && runtimeHost ? syncFreshConversationPreference(stateStore, runtimeHost.runtimeConfigSnapshot().config) : stateStore.read(),
+    shutdown: quitCoordinator.snapshot(),
+    state: !quitting && browserHost && runtimeHost ? syncFreshConversationPreference(stateStore, runtimeHost.runtimeConfigSnapshot().config) : stateStore.read(),
     browser: startupFailed ? null : browserHost?.snapshot() ?? null,
     connectorName: runtimeHost?.browserConnectorName() ?? "Codex Native",
     connectorNames: {
@@ -1179,44 +1184,54 @@ function registerIpc({ logger, stateStore }) {
   });
 }
 
-async function requestQuit() {
-  if (shutdownInProgress || exitCommitted) {
-    return { ok: false, message: "Launcher shutdown is already in progress" };
-  }
-  shutdownInProgress = true;
-  try {
+// Staged shutdown: once admission closes, a failed stage keeps the workspace closed and
+// retries resume from that stage, so a half-closed launcher is never offered as usable.
+const quitCoordinator = createQuitCoordinator({
+  preflight() {
     const activeOperation = runtimeHost?.currentOperation() || browserHost?.currentOperation({ includeTasks: false });
     if (activeOperation) {
       throw new Error(`Wait for ${activeOperation} to finish before quitting Web2Harness`);
     }
+  },
+  async blockAdmission() {
     // Let an in-flight installation commit or roll back before closing its worker.
     // The startup continuation checks quitting before constructing browser/runtime hosts.
     quitting = true;
-    await runtimePreparation?.catch(() => {});
-    await requestQueue?.control("cancel-all");
-    await runtimeSupervisor?.shutdown({ cancelActiveTurns: true, force: true });
-    await requestQueue?.close();
-    requestQueue = null;
+    requestQueue?.beginShutdown();
     stopCatalogVerificationMonitor();
-    quitting = true;
-    await browserHost?.persistSession();
-    browserHost?.destroy();
-    await browserControl?.close();
-    updateController?.stop();
-    await diagnosticHistory?.close();
+    await runtimePreparation?.catch(() => {});
+  },
+  cancelTasks: () => requestQueue?.control("cancel-all"),
+  stopRuntime: async () => runtimeSupervisor ? runtimeSupervisor.shutdown({ cancelActiveTurns: true, force: true }) : { status: "stopped" },
+  persistSession: async () => { await browserHost?.persistSession(); },
+  closeQueue: async () => {
+    await requestQueue?.finishShutdown();
+    requestQueue = null;
+  },
+  destroyBrowser: () => browserHost?.destroy(),
+  closeControl: () => browserControl?.close(),
+  stopUpdates: () => updateController?.stop(),
+  closeDiagnostics: () => diagnosticHistory?.close(),
+  commitExit() {
     exitCommitted = true;
-    app.quit();
-    return { ok: true };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    quitting = false;
-    showMainWindow();
-    publishOperation({ name: "launcher-quit", status: "failed", message });
-    return { ok: false, message };
-  } finally {
-    shutdownInProgress = false;
-  }
-}
+    try { app.quit(); } catch (error) { exitCommitted = false; throw error; }
+  },
+  // Explicit user override after a failed shutdown; best-effort releases already ran.
+  forceExit() {
+    exitCommitted = true;
+    app.exit(0);
+  },
+  log: (event, state) => startupLogger?.[state.status === "failed" ? "error" : "info"](event, safeDetail(state)),
+  onState(state) {
+    quitting = state.admissionClosed;
+    send("launcher:shutdown-state", state);
+    if (state.status === "failed") {
+      showMainWindow();
+      publishOperation({ name: "launcher-quit", status: "failed", message: state.message });
+    }
+  },
+});
+function requestQuit() { return quitCoordinator.requestQuit(); }
 
 async function start() {
   const gotLock = app.requestSingleInstanceLock();

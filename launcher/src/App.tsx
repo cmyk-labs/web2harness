@@ -5,6 +5,7 @@ import { FatalMessage } from "./components/FatalMessage";
 import { LauncherShell } from "./features/shell/LauncherShell";
 import { Onboarding } from "./features/startup/Onboarding";
 import { StartupScreen } from "./features/startup/StartupScreen";
+import { ShutdownScreen } from "./features/startup/ShutdownScreen";
 import { copyFor } from "./i18n";
 import { api as launcherApi } from "./ipc";
 import { LicenseProvider, useLicense } from "./features/licensing/LicenseContext";
@@ -17,6 +18,7 @@ import type {
   LogRecord,
   OperationState,
   StartupState,
+  ShutdownState,
 } from "./types";
 
 export function App() {
@@ -28,6 +30,7 @@ function LauncherApp() {
   const api = launcherApi;
   const license = useLicense();
   const [snapshot, setSnapshot] = useState<LauncherSnapshot | null>(null);
+  const [shutdown, setShutdown] = useState<ShutdownState>();
   const [browser, setBrowser] = useState<BrowserState | null>(null);
   const [operation, setOperation] = useState<OperationState | null>(null);
   const [logs, setLogs] = useState<LogRecord[]>([]);
@@ -84,6 +87,7 @@ function LauncherApp() {
       else
         setSnapshot((current) => (current ? { ...current, startup } : current));
     });
+    const unsubscribeShutdown = api.onShutdownState(setShutdown);
     void refreshSnapshot();
     const unsubscribeState = api.onStateChanged((state) => {
       setSnapshot((current) =>
@@ -113,6 +117,7 @@ function LauncherApp() {
     return () => {
       cancelled = true;
       unsubscribeStartup();
+      unsubscribeShutdown();
       unsubscribeState();
       unsubscribeBrowser();
       unsubscribeOperation();
@@ -150,6 +155,13 @@ function LauncherApp() {
         stage: "loading-shell",
         elapsedMs: 0,
       });
+
+  const shutdownState = shutdown ?? snapshot?.shutdown;
+  if (shutdownState?.admissionClosed) return <div className="app-root" data-theme="dark" data-language={language}
+    data-platform={snapshot?.platform} data-profile={snapshot?.profile}>
+    <ShutdownScreen state={shutdownState} language={language} version={snapshot?.version}
+      retry={() => api.quit()} forceQuit={() => api.forceQuit()} exportLogs={() => api.exportLogs()} />
+  </div>;
 
   if (!license.active && snapshot && (license.status || license.error)) {
     return <div className="app-root" data-theme="dark" data-language={language} data-platform={snapshot.platform} data-profile={snapshot.profile}>

@@ -22,7 +22,7 @@
   "scripts": {
     "dev": "bun run scripts/dev.cjs",
     "audit": "bun audit",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --project tsconfig.electron.json",
     "build:renderer": "vite build",
     "build": "bun run typecheck && bun run build:renderer",
     "build:runtime": "bun run scripts/prepare-runtime.cjs && bun run ../scripts/build-windows-helpers.ts",

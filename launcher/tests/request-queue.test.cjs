@@ -26,6 +26,21 @@ async function fixture(t, options = {}) {
   };
 }
 
+test("shutdown rejects new admission but permits physical settlement and retryable closure", async t => {
+  const f = await fixture(t), active = await f.add("shutdown_active");
+  f.resources.add("trace_shutdown_active");
+  f.queue.beginShutdown();
+  await assert.rejects(f.add("shutdown_new"), { code: "queue_shutting_down" });
+  await f.queue.control("cancel-all");
+  assert.equal((await f.queue.request("poll", active.ticket)).record.state, "stopping");
+  await assert.rejects(f.queue.finishShutdown(), /resources have not been released/);
+  f.resources.delete("trace_shutdown_active");
+  await f.queue.request("settle", { ...active.ticket, outcome: "cancelled" });
+  await f.queue.finishShutdown();
+  assert.equal(f.queue.snapshot().active, 0);
+  assert.equal(f.queue.snapshot().closed, true);
+});
+
 test("only a verified native page can isolate an unknown send while retaining its resource slot", async t => {
   const proof = { version: 1, inputSettled: true, helperPid: 912, surfaceId: "owned-surface" };
   const f = await fixture(t, { settings: { maxConcurrent: 2, queueTimeoutMinutes: 15, minSendIntervalSeconds: 1 },

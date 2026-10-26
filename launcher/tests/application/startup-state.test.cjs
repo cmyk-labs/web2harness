@@ -5,6 +5,15 @@ const vm = require("node:vm");
 const fs = require("node:fs");
 const path = require("node:path");
 const main = fs.readFileSync(path.join(__dirname, "../../electron/main.cjs"), "utf8");
+const { createQuitCoordinator } = require("../../electron/runtime/quit-coordinator.cjs");
+// Exercise the real dependency wiring as well as the coordinator's behavioral suite.
+function installQuit(sandbox) {
+  Object.assign(sandbox, { createQuitCoordinator, send() {}, startupLogger: null, safeDetail: value => value });
+  const begin = main.indexOf("const quitCoordinator = createQuitCoordinator({");
+  const end = main.indexOf("async function start()", begin);
+  assert.ok(begin >= 0 && end > begin);
+  vm.runInNewContext(main.slice(begin, end), sandbox);
+}
 
 test("storage measurement remains available during startup and failure; cleanup waits for readiness", () => {
   const state = new StartupState();
@@ -25,6 +34,7 @@ test("initial shell snapshot is available without runtime or browser constructio
     createPendingSettings: require("../../electron/runtime/pending-settings.cjs").createPendingSettings, licenseController: {},
     handle: (channel, handler) => { if (channel === "launcher:snapshot") snapshot = handler; },
     startup: new StartupState(), startupFailed: false, runtimeHost: null, browserHost: null, requestQueue: null,
+    quitting: false, quitCoordinator: { snapshot: () => ({ status: "idle", admissionClosed: false }) },
     LAUNCHER_PROFILE: { kind: "development", codexHome: "/fixture/codex" }, CORE_HOME: "/fixture/core",
     launcherUserData: "/fixture/launcher", stateStore: { read: () => state }, logger: { recent: () => [] },
     GITHUB_URL: "", projectLinks: require("../../electron/project-links.cjs").projectLinks,
@@ -42,14 +52,14 @@ test("quit waits for the installation transaction and prevents startup continuat
   let finish;
   const calls = [];
   const sandbox = {
-      shutdownInProgress: false, exitCommitted: false, quitting: false, diagnosticHistory: null,
+    exitCommitted: false, quitting: false, diagnosticHistory: null,
     updateController: { stop: () => calls.push("updates stopped") },
     runtimePreparation: new Promise(resolve => { finish = resolve; }), runtimeHost: null, browserHost: null, requestQueue: null, browserControl: null,
-    runtimeSupervisor: { shutdown: async () => calls.push("shutdown") },
+    runtimeSupervisor: { shutdown: async () => { calls.push("shutdown"); return { status: "stopped" }; } },
     stopCatalogVerificationMonitor() {}, app: { quit: () => calls.push("quit") },
     showMainWindow() {}, publishOperation: () => assert.fail("Quit should succeed"),
   };
-  vm.runInNewContext(main.slice(main.indexOf("async function requestQuit()"), main.indexOf("async function start()")), sandbox);
+  installQuit(sandbox);
   const quitting = sandbox.requestQuit();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sandbox.quitting, true);
@@ -64,11 +74,11 @@ for (const shutdownFails of [false, true]) test(`package smoke follows normal sh
   let browserDestroyed = false;
   let windowDestroyed = false;
   const sandbox = {
-      requestQueue: null, Error, shutdownInProgress: false, exitCommitted: false, quitting: false, runtimePreparation: Promise.resolve(), diagnosticHistory: null,
+    requestQueue: null, Error, exitCommitted: false, quitting: false, runtimePreparation: Promise.resolve(), diagnosticHistory: null,
     updateController: { stop: () => calls.push("updates stopped") },
     runtimeRootProvider: () => "/fixture/runtime", runtimeHost: { currentOperation: () => null },
     runtimeSupervisor: { runtimeCommand: () => ({ executable: "/fixture/bun", args: ["--version"], cwd: "/fixture" }),
-      shutdown: async () => calls.push("runtime stopped") },
+      shutdown: async () => { calls.push("runtime stopped"); return { status: "stopped" }; } },
     browserHost: { currentOperation: () => null,
       persistSession: async () => {
         assert.equal(browserDestroyed, false);
@@ -90,12 +100,12 @@ for (const shutdownFails of [false, true]) test(`package smoke follows normal sh
     logger: { info() {} }, stopCatalogVerificationMonitor() {},
     showMainWindow() {}, publishOperation() {},
   };
-  vm.runInNewContext(main.slice(main.indexOf("async function requestQuit()"), main.indexOf("async function start()")), sandbox);
+  installQuit(sandbox);
   const branch = main.slice(main.indexOf('  if (process.argv.includes("--launcher-smoke-test")) {'), main.indexOf("  // Activation precedes"));
   assert.ok(branch.includes("verifyUnactivatedPackage"));
   const result = vm.runInNewContext(`(async () => { ${branch} })()`, sandbox);
   if (shutdownFails) {
-    await assert.rejects(result, /Package smoke shutdown failed: Fixture persistence failure/);
+    await assert.rejects(result, /Package smoke shutdown failed: Quit failed at session: Fixture persistence failure/);
     assert.equal(windowDestroyed, false);
     assert.equal(browserDestroyed, false);
     assert.deepEqual(calls, ["verified marker", "runtime stopped"]);

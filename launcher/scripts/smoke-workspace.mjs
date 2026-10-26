@@ -9,6 +9,7 @@ import { runRuntimeParametersSmoke } from './smoke-runtime-parameters.mjs';
 import { runPendingSettingsSmoke } from './smoke-pending-settings.mjs';
 import { runStorageSmoke } from './smoke-storage.mjs';
 import { runWindowLayoutSmoke } from './smoke-window-layout.mjs';
+import { runShutdownSmoke } from './smoke-shutdown.mjs';
 import { resolve } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
@@ -57,6 +58,11 @@ await context.addInitScript(installWorkspaceFixture);if(process.env.WORKSPACE_SM
  check('Storage renderer has no JavaScript errors',errors.length===0);
  await writeFile(out+'/results.json',JSON.stringify({scope:'storage',passed:checks.length,checks,errors},null,2));
  console.log(JSON.stringify({scope:'storage',passed:checks.length,errors}));
+}else if(process.env.WORKSPACE_SMOKE_SCOPE==='shutdown'){
+ await runShutdownSmoke({context,origin,out,check,errors});
+ check('Shutdown renderer has no JavaScript errors',errors.length===0);
+ await writeFile(out+'/results.json',JSON.stringify({scope:'shutdown',passed:checks.length,checks,errors},null,2));
+ console.log(JSON.stringify({scope:'shutdown',passed:checks.length,errors}));
 }else{
 const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));await page.goto(origin);await page.getByRole('region',{name:'概览',exact:true}).waitFor();await page.waitForTimeout(600);
 await page.screenshot({path:out+'/overview-zh.png'});

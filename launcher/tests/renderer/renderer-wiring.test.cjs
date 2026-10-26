@@ -88,7 +88,7 @@ test("foreground requests are registered before runtime preparation", () => {
 test("normal shutdown persists the ChatGPT session before closing browser views", () => {
   assert.match(
     electronMain,
-    /runtimeSupervisor\?\.shutdown\(\{ cancelActiveTurns: true, force: true \}\)/,
+    /runtimeSupervisor\.shutdown\(\{ cancelActiveTurns: true, force: true \}\)/,
   );
   const persist = electronMain.indexOf("await browserHost?.persistSession()");
   const destroy = electronMain.indexOf("browserHost?.destroy()", persist);
@@ -221,7 +221,7 @@ test("the shell paints before runtime preparation, while helpers wait for verifi
 test("DEV launcher exposes its profile and recognizes its MCP Bridge runtime", () => {
   assert.match(electronMain, /profile:\s*LAUNCHER_PROFILE\.kind/);
   assert.match(electronMain, /if \(IS_DEV_PROFILE\) \{[\s\S]*?config\?\.mode === "mcp-bridge"[\s\S]*?runtimeSupervisor\.startIfConfigured\(\)[\s\S]*?\} else void \(async \(\) => \{/);
-  assert.match(electronMain, /await runtimeSupervisor\?\.shutdown\(\{ cancelActiveTurns: true, force: true \}\)/);
+  assert.match(electronMain, /runtimeSupervisor\.shutdown\(\{ cancelActiveTurns: true, force: true \}\)/);
   assert.match(electronMain, /packaged:\s*app\.isPackaged && !IS_DEV_PROFILE/);
   assert.doesNotMatch(electronMain, /IS_DEV_PROFILE && !stateStore\.read\(\)\.onboardingComplete/);
   assert.match(electronMain, /await licenseController\.waitForActivation\(\)/);
@@ -499,6 +499,7 @@ test("fresh-conversation snapshot uses runtime configuration and mode switching 
   };
   const sandbox = {
     startupFailed: false, startup: { snapshot: () => ({ status: "ready" }) },
+    quitting: false, quitCoordinator: { snapshot: () => ({ status: "idle", stage: "preflight", admissionClosed: false }) },
     createQueueSettingsSaver: require("../../electron/runtime/queue-settings.cjs").createQueueSettingsSaver,
     createPendingSettings: require("../../electron/runtime/pending-settings.cjs").createPendingSettings, licenseController: {},
     handle: (name, handler) => handlers.set(name, handler), runtimeHost,

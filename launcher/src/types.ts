@@ -160,6 +160,13 @@ export interface StartupState {
   message?: string;
 }
 
+export interface ShutdownState {
+  status: "idle" | "stopping" | "failed" | "forcing" | "exited";
+  stage: string;
+  admissionClosed: boolean;
+  message?: string;
+}
+
 export interface DiagnosticRange {
   range: "all" | "24h" | "custom";
   start?: string;
@@ -197,6 +204,7 @@ export interface DiagnosticExport {
 
 export interface LauncherSnapshot {
   startup: StartupState;
+  shutdown?: ShutdownState;
   profile: LauncherProfile;
   profilePaths: {
     coreHome: string;
@@ -236,6 +244,9 @@ export interface WorkspaceStatus {
 }
 
 export interface LauncherApi {
+  quit(): Promise<{ ok: boolean; message?: string }>;
+  forceQuit(): Promise<{ ok: boolean; message?: string }>;
+  onShutdownState(listener: (state: ShutdownState) => void): () => void;
   queueStatus(): Promise<RequestQueueStatus>;
   queryQueue(query?: QueueQuery & { snapshotId?: string }): Promise<QueuePage & { snapshotId: string }>;
   saveQueueSettings(settings: RequestSchedulingSettings, expectedRevision: number, parameters?: RuntimeParameters, parameterEdits?: RuntimeParameterEdits): Promise<{
