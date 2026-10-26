@@ -336,6 +336,8 @@ An exact reconnect retains the original failed operation, including an unclassif
 
 **Verify:** a complete answer and expected tool results return to Codex. Identify any partial file changes from a failed attempt before requesting the same operation again.
 
+A stream that ends without a public final answer cannot be delivered; the bridge does not resend the request. One observed cause (2026-10-26, GPT-6 Sol tool rounds) is the model addressing a ChatGPT-side function such as `functions.exec` in a hidden commentary message instead of returning a Codex tool-call block; the website turn then waits for a tool result that never comes, so no final answer exists. Retry once in a new Codex task and keep the safe log; the bridge does not invent the missing answer.
+
 For Launcher queue status polling, `browser.queue_poll_transport_retry` records one retry after a local `ECONNRESET`. It uses the same captured endpoint, owner ticket and original 10-second deadline; the retry only refreshes that owner's status/heartbeat. A second reset, an expired deadline, an explicit owner rejection or malformed response still fails. Enqueue, send permits, send receipts and settlement are not retried by this rule. A single broken status-query connection therefore need not cancel otherwise healthy browser work, while actual cancellation and ownership failures remain effective.
 
 ### The Web answer exists but Codex reports `browser_stream_inconsistent`
