@@ -549,6 +549,8 @@ function toolBridgeMaps(parsed: CodexParsedRequest): {
 }
 
 const inProcessBodyBudgets = new WeakMap<AppConfig, HttpBodyBudget>();
+/** Grace after shutdown reports completion before a still-open daemon process exits. */
+const SHUTDOWN_EXIT_GRACE_MS = 1_000;
 
 function bodyBudgetFor(config: AppConfig): HttpBodyBudget {
   let budget = inProcessBodyBudgets.get(config);
@@ -1056,7 +1058,9 @@ async function compactRequestFromBody(
 export function startServer(
   config: AppConfig,
   dependencies: { fetchUpstream?: NativeFetch; adapterFactory?: ChatGptWebAdapterFactory; bodyBudget?: HttpBodyBudget;
-    modelCatalogFetches?: ModelCatalogFetches; nativeWebSocketConnect?: NativeWebSocketConnect } = {},
+    modelCatalogFetches?: ModelCatalogFetches; nativeWebSocketConnect?: NativeWebSocketConnect;
+    /** Daemon process only: terminate once shutdown has completed but the process is still held open. */
+    exitAfterShutdown?: (code: number) => void } = {},
 ): ReturnType<typeof Bun.serve> {
   if (config.purpose === "dev-harness") {
     assertDevRuntimeIsolation(config);
@@ -1538,15 +1542,36 @@ export function startServer(
       }
       const flushControlResponse = shutdownCompletionObservers.size > 0;
       for (const complete of [...shutdownCompletionObservers]) complete(failures.length > 0);
+      scheduleExitAfterShutdown();
       // The authenticated streaming route requires an idle server. Signal shutdown
       // has no such precondition and must close remaining HTTP sockets after cleanup.
       await server.stop(!flushControlResponse);
+      // A graceful stop resolves once in-flight requests, including the streamed control result,
+      // have finished, but leaves idle keep-alive client sockets open. Close what remains now
+      // that the result has been delivered.
+      if (flushControlResponse) await server.stop(true);
     })().catch(async error => {
       process.exitCode = 1;
       console.error(`[web2harness] server shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
       for (const complete of [...shutdownCompletionObservers]) complete(true);
+      scheduleExitAfterShutdown();
       await server.stop(true);
     });
+  }
+  // Cleanup has finished and its result is on the wire. Outbound keep-alive connections that a
+  // just-cancelled turn used (for example through a local proxy) can still hold the process open;
+  // the supervisor then waited 30 s before a forced stop. Give the result and a natural exit a
+  // short grace, then terminate. The timer never keeps an otherwise finished process alive.
+  let exitScheduled = false;
+  function scheduleExitAfterShutdown(): void {
+    const exit = dependencies.exitAfterShutdown;
+    if (!exit || exitScheduled) return;
+    exitScheduled = true;
+    const timer = setTimeout(() => {
+      diagnosticEvent("info", "runtime.daemon_exit_after_shutdown", { graceMs: SHUTDOWN_EXIT_GRACE_MS });
+      exit(typeof process.exitCode === "number" ? process.exitCode : 0);
+    }, SHUTDOWN_EXIT_GRACE_MS);
+    timer.unref?.();
   }
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);

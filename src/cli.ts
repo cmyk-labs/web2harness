@@ -617,7 +617,7 @@ async function main(): Promise<void> {
   } else if (command === "serve") {
     assertNoArgs(args);
     const config = loadConfig();
-    const server = startServer(config);
+    const server = startServer(config, { exitAfterShutdown: code => process.exit(code) });
     startLogMaintenance([join(getConfigDir(), "logs")]);
     stdout.write(`web2harness ${VERSION} listening on http://${config.host}:${server.port}/v1 (${config.mode})\n`);
     await new Promise<void>(() => {});
