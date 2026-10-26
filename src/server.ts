@@ -17,6 +17,7 @@ import {
   extractChatGptTurnIdentity,
   extractCodexTurnIdentityFromBody,
   extractChatGptCompactionSourceRevision,
+  findChatGptCompactionSourceRevision,
 } from "./adapters/chatgpt-web/prompt/environment";
 import { rememberCompactionContinuation } from "./adapters/chatgpt-web/conversation/compaction-continuation";
 import { bridgeToResponsesSSE } from "./responses/stream";
@@ -798,11 +799,14 @@ async function responseRequestFromBody(
     const body = parsed._rawBody as { input?: unknown[] };
     // v1 installs the bounded user-message output, whereas v2 retains the original source.
     // Authenticate both exact producer-defined representations, never arbitrary rewrites.
-    const v1Source = extractChatGptCompactionSourceRevision({
+    // Inspect the literal retained form: it may contain no human instruction (a delegated or
+    // goal task), and an unchanged summary must not substitute an older checkpoint's recovered
+    // synthetic task here (upstream 4a9035f).
+    const v1Source = findChatGptCompactionSourceRevision({
       ...parsed,
       _rawBody: { ...body, input: buildCompactV1Output(extractCompactUserMessages(body.input), summary) },
-    });
-    rememberCompactionContinuation(parsed, identity, [source, v1Source], summary);
+    }, { recoverCheckpoint: false });
+    rememberCompactionContinuation(parsed, identity, v1Source ? [source, v1Source] : [source], summary);
   };
 
   if (compaction) {

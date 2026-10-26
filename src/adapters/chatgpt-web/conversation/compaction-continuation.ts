@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { decodeCompactionSummary, isReadableCompactionSummaryText, SUMMARY_PREFIX } from "../../../responses/compaction";
 import type { CodexParsedRequest } from "../../../types";
 import type { ChatGptTurnIdentity, ChatGptTurnUserRevision } from "../prompt/environment";
+import { readNativeThreadDelegation } from "../../../responses/native-context";
 
 interface CompletedCheckpoint {
   summaryHash: string;
   sourceHashes: ReadonlySet<string>;
   source: ChatGptTurnUserRevision;
+  sourceWasSyntheticInstruction: boolean;
 }
 
 // Evidence of a checkpoint actually returned by this daemon, not authority inferred from text
@@ -35,10 +37,30 @@ export function rememberCompactionContinuation(
 ): void {
   const key = scope(parsed, identity);
   if (!key || !parsed._compactionRequest || !summary || !sources[0]) return;
+  // Adapted from miuuyy/codex-chatgpt-web c168286, 4a9035f and 3b47927 (MIT): native compaction
+  // drops goals and delegations while retaining older human messages. Keep this checkout's
+  // scope and canonical source history.
+  const input = (parsed._rawBody as { input?: Array<Record<string, unknown>> } | undefined)?.input;
+  const previous = recoverCompactionInstruction(parsed, identity);
+  const sourceItem = Array.isArray(input) ? input.find(item => item && item.id === sources[0]!.itemId
+    && digest([(item.internal_chat_message_metadata_passthrough as { turn_id?: unknown } | undefined)?.turn_id,
+      item.type === "function_call_output" ? item.output : item.content]) === sourceDigest(sources[0]!)) : undefined;
+  const metadata = sourceItem?.internal_chat_message_metadata_passthrough as {
+    turn_id?: unknown; content_item_kinds?: unknown;
+  } | undefined;
+  const nativeGoal = sourceItem?.type === "message" && sourceItem.role === "user"
+    && typeof sourceItem.id === "string" && !!sourceItem.id
+    && typeof metadata?.turn_id === "string" && !!metadata.turn_id.trim()
+    && Array.isArray(metadata.content_item_kinds) && metadata.content_item_kinds.length === 1
+    && metadata.content_item_kinds[0] === "goal.internal_context";
+  const sourceWasSyntheticInstruction = nativeGoal || !!(sourceItem && readNativeThreadDelegation(sourceItem))
+    || previous?.sourceWasSyntheticInstruction === true && previous.source.itemId === sources[0].itemId
+      && sourceDigest(previous.source) === sourceDigest(sources[0]);
   checkpoints.delete(key);
   checkpoints.set(key, {
     summaryHash: digest(summary), sourceHashes: new Set(sources.map(sourceDigest)),
     source: structuredClone(sources[0]),
+    sourceWasSyntheticInstruction,
   });
   while (checkpoints.size > MAX_CHECKPOINTS) checkpoints.delete(checkpoints.keys().next().value!);
 }
@@ -55,9 +77,10 @@ export function isAcceptedCompactionContinuation(
 export function recoverCompactionInstruction(
   parsed: CodexParsedRequest,
   identity: ChatGptTurnIdentity,
-): { source: ChatGptTurnUserRevision; summaryIndex: number } | undefined {
+): { source: ChatGptTurnUserRevision; summaryIndex: number; sourceWasSyntheticInstruction: boolean } | undefined {
   const accepted = acceptedCheckpoint(parsed, identity);
-  return accepted ? { source: structuredClone(accepted.checkpoint.source), summaryIndex: accepted.summaryIndex } : undefined;
+  return accepted ? { source: structuredClone(accepted.checkpoint.source), summaryIndex: accepted.summaryIndex,
+    sourceWasSyntheticInstruction: accepted.checkpoint.sourceWasSyntheticInstruction } : undefined;
 }
 
 function acceptedCheckpoint(
