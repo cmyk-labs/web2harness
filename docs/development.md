@@ -106,16 +106,46 @@ Review covers correctness, scope, compatibility, maintainability, and evidence. 
 ## Change workflow
 
 1. Inspect the working tree and preserve unrelated changes. Define the behavior being changed and the components that own it.
-2. Create or update `dev-notes/worklog/YYYY-MM-DD-topic.md` when work begins. Record objective, scope, status, decisions, results, unresolved issues, and next steps. Update it at meaningful milestones and before handoff. Keep the local development-note index current.
+2. Define completion criteria. For complex work needing continuity across sessions, maintain one [task record](#development-records); routine changes need no separate note.
 3. Change the shared implementation. DEV must use the same Responses server, browser adapter, model catalog, tool relay, retry, compaction, and lifecycle implementation as regular operation. Do not create a simplified DEV execution path to make a test pass.
-4. Run the [checks required for the change](#change-validation). Preserve existing audit failures in the record; an unrelated functional pass does not clear them.
-5. Update English and Simplified Chinese formal documents together when behavior changes. Keep historical investigations and incident details in dated local records, with raw logs and baselines in ignored `output/`.
+4. Run the [checks required for the change](#change-validation). Keep unresolved audit failures visible in the task or acceptance evidence; an unrelated functional pass does not clear them.
+5. Update English and Simplified Chinese formal documents together when behavior changes. Integrate durable decisions into the relevant manual or tests. Keep necessary raw evidence and baselines in ignored `output/`; do not create a second narrative of the same task.
 6. For execution or browser behavior changes, run the isolated acceptance procedure. For installer, updater, or service changes, use a disposable VM or dedicated test OS as required by the release manual.
-7. Review the final diff. Report changed behavior, checks passed, checks failed, checks not executed, and remaining risks separately.
+7. Review the final diff. Report changed behavior, passed/failed/unexecuted/maintainer-deferred checks, and remaining limitations that affect the result.
 
 Do not commit credentials, cookies, browser profiles, raw prompt contents, unredacted logs, local configuration backups, or production baselines. Store copied historical test source as text, such as `.test.ts.txt`, so test discovery cannot execute it.
 
-Development records under `dev-notes/` remain outside Git. Formal documentation must explain current behavior without relying on a private worklog. Follow [AGENTS](../AGENTS.md) when maintaining these records during automated work.
+Task records under `dev-notes/` remain outside Git and are not recoverable merely because the source is versioned. Formal documentation must explain current behavior independently. Follow [AGENTS](../AGENTS.md) during automated work.
+
+<a id="upstream-fixes"></a>
+
+### Porting upstream fixes
+
+For a defect that may originate upstream, use the original project identified in the [README provenance](../README.md#project-notes) and relevant official dependency/project sources. Prioritize their fixes, commits and tests when they address the same problem.
+
+1. Compare the local reproduction with the upstream issue, patch and regression test. Confirm the failure mechanism, affected versions and prerequisites rather than relying on a similar issue title or release note.
+2. Check the fix against this project's architecture, dependencies, platforms and runtime modes. Port the applicable change with its necessary prerequisites while preserving [native Codex capabilities](architecture.md#native-tools), explicit choices and isolation. If no fix applies or a source is unavailable, explain the limitation and continue local diagnosis.
+3. Retain the source commit/PR link, local adaptations and their rationale in the change description or relevant code comments. Check license and attribution requirements and preserve required notices. Use an existing task record only when the [record lifecycle](#development-records) calls for one.
+4. Run the reproduction and [affected checks](#change-validation) against the local candidate. Report local results separately from upstream test results, including unresolved differences and unexecuted checks.
+
+<a id="development-records"></a>
+
+### Task records and timestamps
+
+Use `dev-notes/` only for complex work that needs continuity across sessions. Keep one `dev-notes/<topic>.md` per active topic, with a stable descriptive filename. Reuse it across dates and agents; the coordinating agent incorporates useful child results. Routine edits, status replies, mechanical Git operations, and individual child tasks do not need separate records. No permanent index, template, or worklog/change/incident hierarchy is required; the directory may be empty.
+
+When resuming related work, check the matching record against the working tree and original evidence. Updating a record's timestamp does not renew a previous verification result; retain when it was observed and explain why it remains applicable.
+
+A record only needs:
+
+- The goal, scope, and observable completion criteria.
+- Progress and relevant code locations; effective decisions, user corrections, and rejected approaches that still affect the work.
+- Verification results and limits: command or method, environment, source state, event time, and passed/failed/unexecuted/maintainer-deferred status. An old pass is not evidence for an unverified new candidate.
+- Blockers and the next action. Separate confirmed facts from hypotheses.
+
+Update meaningful state changes and before a handoff; do not append every command or copy the same account into another report. Use **Created** and **Updated** in `YYYY-MM-DD HH:mm:ss +08:00`, reading the actual clock in Asia/Shanghai. Status applies as of Updated, so a duplicate status timestamp is unnecessary. Date significant decisions and validation events separately from the time they were recorded. Retain known historical precision and explicitly mark missing time; filesystem modification time, list order, and “latest/current” cannot establish an event's time. Never invent missing seconds.
+
+At completion or supersession, integrate durable knowledge into existing manuals, code comments, or appropriate regression tests. Carry unresolved items into the relevant active task. Preserve failures that still affect diagnosis or acceptance and the evidence required by a published investigation or release; resolved routine failures and superseded task narratives do not require permanent notes. After that transfer, remove the temporary record and update incoming references. This lifecycle authorizes cleanup of the task's notes, not unrelated files or raw evidence. Handle unique original evidence explicitly: retain it in private storage with provenance, or record its unavailability when its disposal is authorized. Only redacted, necessary conclusions belong in public documentation.
 
 <a id="design-requirements"></a>
 
@@ -257,7 +287,7 @@ This is the required contract for development, regression, and live acceptance. 
 5. **Prepare an owned fixture.** Put inputs under `DEV_HOME/workspaces/NAME` and use `bun run dev:chat` or `bun run dev:codex` with that explicit working directory and an available Web model. Keep Codex sandbox and approval enforcement enabled. Do not target the user's working project or production data.
 6. **Prove the changed behavior.** Execution changes require read → native patch → command assertion → final response evidence, including tool events and the resulting file. Lifecycle/cancellation changes require an active DEV cancellation, terminal cancellation with zero active turns, and a new real Codex request without restarting the service. Continuation/compaction changes additionally require the relevant real continuation/compaction path. Bound fault injection to one verified DEV browser target or owned transport. MCP tests also require the remote-isolation checks below.
 7. **Compare the production boundary.** Recheck baseline hashes and process identities. Investigate differences; do not restore or overwrite production from a backup. Do not compare active history or log files, which may legitimately change. Cancel/close only verified owned test resources. Preserve existing work and evidence.
-8. **Record the result and handoff.** Update the worklog with actual outcomes and remaining issues. Separate automated, fixture-browser, simulated, and authenticated live checks. Mark each as passed, failed, or not executed; process exit code zero and a model's success claim alone are not live end-to-end evidence.
+8. **Record the result and handoff.** Save actual outcomes and remaining issues with the acceptance evidence, and update an active task record when applicable. Separate automated, fixture-browser, simulated, and authenticated live checks. Mark each as passed, failed, or not executed; process exit code zero and a model's success claim alone are not live end-to-end evidence.
 
 ### Protected production boundary
 

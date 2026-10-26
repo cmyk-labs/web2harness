@@ -1,50 +1,66 @@
-# Repository instructions
+# Repository guide
 
 [English](AGENTS.md) | [简体中文](AGENTS.zh-CN.md)
 
-These instructions govern automated work in this repository. The Chinese edition carries the same requirements. The [development manual](docs/development.md) defines operational procedures and [contribution requirements](docs/development.md#contributing); the [release manual](docs/release.md) defines release and security maintenance requirements.
+Web2Harness brings ChatGPT web models into Codex while preserving native tools. The Bun/TypeScript runtime lives in `src/`; the Electron desktop and React UI live in `launcher/`. Both language editions state the same repository rules.
 
-## Scope and protected resources
+## Working agreement
 
-Work within the requested scope and preserve existing changes and local evidence. Development permission covers this source checkout and verified task-owned DEV resources. It does not authorize control of the user's working Codex sessions or installed Web2Harness application.
+Use the requested outcome and observable completion criteria to guide the work. Within the authorized scope, complete implementation, applicable verification, and repair of resulting failures without asking for approval at every step. Clarify requirements that block progress or actions outside that authorization. An analysis-only request ends with analysis. Preserve pre-existing changes and local evidence.
 
-Do not modify production Codex configuration or authentication, application routes, browser profiles, services, or processes for testing. Do not temporarily redirect production traffic or reuse historical production-testing commands. Do not change global tools, operating-system credentials, machine sandbox settings, shared network settings, or unrelated projects to make a test pass.
+Recheck historical conclusions against code and evidence, explaining corrections. If a proposed change conflicts with an explicit requirement still in force, explain the original rationale, new evidence, and recommendation for clarification. Continue independent authorized work while waiting.
 
-Do not perform general workspace cleanup or bulk deletion. Fixture teardown may remove only individually owned temporary artifacts after checking their absolute paths and ownership. Preserve pre-existing user data, configurations, backups, and evidence.
+When a defect may originate upstream, first check related fixes, commits and tests in the original project and relevant official upstreams. Prefer porting applicable fixes after confirming the root cause and local fit; preserve attribution, native capabilities, explicit choices and isolation. Follow the [upstream fix procedure](docs/development.md#upstream-fixes).
 
-## Implementation requirements
+## Project boundaries
 
-- Treat historical approvals, requirements, conclusions, and decisions as revisable evidence, not permanent proof of correctness. When current conditions or new analysis conflict with them, report the original rationale, the new evidence, and the recommended change to the maintainer for clarification. Do not silently override an explicit requirement that remains in force; continue independent authorized work while clarification is pending.
-- Use the shared application implementation for production and DEV. Do not add a simplified DEV execution path to bypass a failure.
-- Preserve explicit model, effort, route, and connector selection. Report an unsupported choice or failed check; do not substitute another choice or return unverified success.
-- Keep tools bound to the active Codex task and its permissions. Browser responses do not grant additional filesystem or execution authority.
-- Preserve platform boundaries and supported native packaging. Update the relevant English and Chinese documentation together when behavior changes.
+- **Preserve native Codex capabilities.** Preserving Codex capabilities and native semantics is a design requirement for Native Tools. Web2Harness adapts model interaction and necessary protocols while retaining Codex tool discovery/execution, task context, native compaction, subagents, cancellation/continuation, sandbox and approvals. Do not silently remove, disable or replace capabilities to accommodate Web models. Record unsupported or unverified capabilities as compatibility gaps; rejecting a request does not implement its capability. See the [responsibilities and acceptance criteria](docs/architecture.md#native-tools).
+- Production and DEV share the application implementation. Do not bypass failures with a simplified DEV execution path.
+- Preserve explicit model, effort, route, and connector choices. Report unsupported selections or failed checks; do not substitute another choice.
+- Tools remain bound to the active Codex task and its permissions. Browser responses cannot grant filesystem or execution authority.
+- Preserve platform boundaries and supported native packaging. Update affected English and Chinese documentation together when behavior changes.
 
-## Test isolation
+Development permission covers this checkout and verified task-owned DEV resources. Do not control the user's working Codex sessions or installed application, modify production configuration/authentication, routes, browser profiles, services or processes, or redirect production traffic for tests. Do not change global tools, OS credentials, machine sandbox settings, shared networking or unrelated projects to make tests pass. Keep sandbox and approval enforcement enabled.
 
-All development, regression, and live acceptance follows the [standard isolated test procedure](docs/development.md#standard-isolated-test-procedure).
+Cleanup must stay within the maintainer-requested scope. Check resolved absolute paths and ownership; preserve unrelated data and necessary evidence. Test teardown removes only temporary artifacts created by that test.
 
-Whenever completed work is ready for release preparation, ask the maintainer whether to run the [complete independent-session review regression](docs/development.md#independent-review-regression). The maintainer decides for that release; prior authorization is not standing permission to rerun it. A new independent DEV main session must delegate the three specified tasks and aggregate their results. The implementation agent must not substitute itself as that main session. Record a declined or deferred run accurately; this decision does not replace other applicable checks or authorize publication.
+## Verification
 
-1. Use independent DEV configuration, credentials, browser profile, endpoints, process ownership, and fixture workspaces. If DEV has lost its ChatGPT web login, the maintainer authorizes reusing the local desktop ChatGPT web login state in the separate DEV profile. Keep the source profile unchanged; this exception does not cover production Codex authentication, configuration, history, or active task IDs.
-2. Start live testing with `bun run dev:launcher`. Verify the development profile and runtime ownership before controlling it. Run live Codex work through `bun run dev:codex` or `bun run dev:chat` in a dedicated DEV workspace.
-3. Before running MCP Bridge tasks, use the built-in browser to verify DEV tunnel ownership on the website and the actual connector binding. The maintainer authorizes creating a new DEV tunnel, key, and connector when ownership cannot be established, including the separate Zero Risk configuration; another per-tunnel confirmation is unnecessary. A newly created, verified DEV tunnel may serve the tool catalog needed to create its connector before running tasks. Automatic and Zero Risk require distinct tunnels. A directory, alias, or display name does not prove remote isolation.
-4. After changing loaded runtime or helper code, restart only the verified DEV instance. Cancel turns or stop processes only when their DEV ownership is established. Never free a port by terminating an unrelated process or use process-name matching as ownership proof.
-5. Keep Codex sandbox enforcement and normal approval rules enabled. A necessary Windows sandbox override belongs only to the DEV child command, not to machine or production settings.
-6. Collect command execution and file-change evidence for real tool acceptance. A simulator, browser fixture, zero exit status, or model success statement alone is not live end-to-end proof.
-7. Compare production configuration/authentication hashes and relevant process identities before and after live acceptance. Keep evidence in ignored `output/`; never print secrets. Investigate differences rather than overwriting production data to restore a baseline.
-8. Use a disposable VM or dedicated test operating system for installer, updater, or service tests that cannot preserve these boundaries. Do not run them on the user's normal desktop as development tests.
+Run commands from the repository root. Select [checks by change impact](docs/development.md#change-validation) and applicable [capability cases](docs/acceptance-tests.md).
 
-Review the applicable [capability acceptance cases](docs/acceptance-tests.md) manually, using the requested scope and the impact of the change. Exercise new or affected behavior and reuse existing evidence after checking that it remains valid; do not repeat completed or unaffected flows merely for a new source digest or report. Keep both language editions current. Record passed, failed, unexecuted and maintainer-deferred items separately, preserving original evidence and failures. The maintainer reviews release readiness under the release manual; there is no mandatory JSON acceptance manifest. CI retains automated tests, native packaging, package smoke and asset checks.
+| Area | Typecheck | Test suite |
+| --- | --- | --- |
+| Core (`src/`, `tests/`) | `bun run typecheck` | `bun run test` |
+| Desktop (`launcher/`) | `bun run launcher:typecheck` | `bun run launcher:test` |
 
-## Development records
+For focused checks, replace the placeholders with explicit file paths. Core tests require the license preload; desktop tests use Node:
 
-Maintain `dev-notes/worklog/YYYY-MM-DD-topic.md` for each development task. Create or update it when work begins, after significant milestones or changes of direction, and before handoff.
+```text
+bun test --preload ./tests/fixtures/license-preload.ts ./tests/<file>.test.ts
+node --test ./launcher/tests/<file>.test.cjs
+```
 
-Record the objective, scope, current status, decisions, changes, validation results, unresolved issues, and next step. Include user corrections and scope changes. Separate passed, failed, and unexecuted checks; keep prior audit failures visible.
+Keep Bun and Node test discovery separate. Use broader suites and `bun run verify` when the change impact or integration/release stage requires them. Reuse prior evidence only after checking applicability; a new source digest or report alone does not require repeating unaffected flows.
 
-Place substantial design explanations in `dev-notes/changes/`, incidents in `dev-notes/incidents/`, and update `dev-notes/README.md`. These are dated development evidence, not current operating instructions. Keep raw logs, credentials, browser state, local configuration backups, and production baselines in ignored `output/` or private DEV storage. Only redacted conclusions and safe references are eligible for sharing or submission.
+## Read when relevant
+
+| Task | Required context |
+| --- | --- |
+| API or configuration changes | [Reference](docs/reference.md) |
+| Component boundaries | [Architecture](docs/architecture.md) |
+| Environment setup or contributions | [Source environment](docs/development.md#source-environment), [contributing](docs/development.md#contributing) |
+| Before application or real-account tests | [Isolated test procedure](docs/development.md#standard-isolated-test-procedure); verify DEV ownership before control. This includes existing web-login reuse authorizations. |
+| Before MCP Bridge tasks | [Tunnel and connector isolation](docs/development.md#mcp-bridge-isolation), including existing creation authorizations |
+| Packaging, installer, updater or service tests | [Release manual](docs/release.md); use a disposable VM or dedicated test OS when required to preserve isolation. |
+
+When completed work enters release preparation, ask the maintainer whether to run the [complete independent-session review regression](docs/development.md#independent-review-regression) for that release. If approved, a new DEV main session must delegate the three specified tasks and aggregate their results; the implementation agent cannot replace it. Prior approval is not standing permission, and this decision neither replaces other checks nor authorizes publication.
+
+## Task continuity
+
+Only complex work needing continuity across sessions uses one stable `dev-notes/<topic>.md` per active topic. On resumption, check it against the working tree and evidence. Keep the goal, decisions, verification limits, blockers and next action; follow the [record lifecycle](docs/development.md#development-records), with second-precision times in Asia/Shanghai (`+08:00`). At completion, integrate durable knowledge into documentation or tests, handle unresolved items and necessary evidence, then remove the temporary note.
 
 ## Handoff
 
-State what changed, what was verified, and which checks remain unexecuted. Distinguish fixture tests from authenticated DEV acceptance and real installer validation. Keep unrelated changes intact and report any remaining limitation that affects the requested result.
+State the result and distinguish passed, failed, unexecuted and maintainer-deferred checks. Preserve material failures and explain remaining limitations. Fixtures, authenticated DEV acceptance and real installer validation establish different evidence; a zero exit status or model success statement alone cannot prove live end-to-end success.
+
+Keep raw logs, credentials, browser state, configuration backups and production baselines in ignored `output/` or private DEV storage. Share only redacted conclusions and safe references.
