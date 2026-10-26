@@ -56,6 +56,8 @@ export interface ParsedNativeToolCallReply {
   /** Reply text with every tool-call block removed — the user-visible assistant text. */
   visibleText: string;
   blockCount: number;
+  /** Missing namespaces restored from a sole current declaration; no response text is rewritten. */
+  namespaceCompletions: number;
 }
 
 interface ToolIndexEntry {
@@ -64,7 +66,7 @@ interface ToolIndexEntry {
   validate: ValidateFunction | undefined;
 }
 
-function buildToolIndex(tools: readonly CodexTool[]): Map<string, ToolIndexEntry> {
+function buildToolIndex(tools: readonly CodexTool[]) {
   const ajv = new Ajv({
     allErrors: true,
     strict: false,
@@ -74,7 +76,8 @@ function buildToolIndex(tools: readonly CodexTool[]): Map<string, ToolIndexEntry
     validateFormats: false,
   });
   addFormats(ajv);
-  const index = new Map<string, ToolIndexEntry>();
+  const exact = new Map<string, ToolIndexEntry[]>();
+  const byName = new Map<string, ToolIndexEntry[]>();
   for (const tool of tools) {
     const wireName = toolIdentityKey(tool.namespace, tool.name);
     let validate: ValidateFunction | undefined;
@@ -85,9 +88,11 @@ function buildToolIndex(tools: readonly CodexTool[]): Map<string, ToolIndexEntry
       // still reaches Codex, which validates authoritatively and can self-correct via feedback.
       validate = undefined;
     }
-    index.set(wireName, { tool, wireName, validate });
+    const entry = { tool, wireName, validate };
+    exact.set(wireName, [...(exact.get(wireName) ?? []), entry]);
+    byName.set(tool.name, [...(byName.get(tool.name) ?? []), entry]);
   }
-  return index;
+  return { exact, byName };
 }
 
 function isObj(value: unknown): value is Record<string, unknown> {
@@ -218,6 +223,7 @@ export function parseNativeToolCallReply(text: string, tools: readonly CodexTool
   const { visibleText, blocks } = splitNativeToolCallBlocks(text);
   const calls: NativeToolCall[] = [];
   const issues: NativeToolCallIssue[] = [];
+  let namespaceCompletions = 0;
   // Markdown allows EOF to close a fence. Only completed replies reach this parser;
   // JSON parsing and the declared tool contract still reject truncated or invalid calls.
   for (const block of blocks) {
@@ -238,22 +244,30 @@ export function parseNativeToolCallReply(text: string, tools: readonly CodexTool
         continue;
       }
       const namespace = raw.namespace;
-      if (namespace !== undefined && (typeof namespace !== "string" || namespace.length === 0)) {
+      const hasNamespace = Object.hasOwn(raw, "namespace");
+      if (hasNamespace && (typeof namespace !== "string" || namespace.length === 0)) {
         issues.push(issueFor(callIndex, "namespace must be a nonempty string when supplied", name, "tool_namespace"));
         continue;
       }
-      const entry = index.get(toolIdentityKey(namespace as string | undefined, name));
-      if (!entry) {
-        issues.push(issueFor(callIndex, `unknown tool ${JSON.stringify(name)} — use an exact declared tool name`, name,
-          tools.some(tool => tool.name === name) ? "tool_namespace" : "tool_name"));
+      // Preserve an existing exact identity first, including a declared global tool.
+      // Only an otherwise unmatched bare name may recover a sole current declaration.
+      // Never use kind, arguments or stale history to break a collision.
+      const exact = index.exact.get(toolIdentityKey(namespace as string | undefined, name));
+      const candidates = exact ?? (!hasNamespace ? index.byName.get(name) : undefined) ?? [];
+      if (candidates.length !== 1) {
+        issues.push(issueFor(callIndex, candidates.length > 1
+          ? `ambiguous tool ${JSON.stringify(name)} — supply an exact, uniquely declared namespace/name pair`
+          : `unknown tool ${JSON.stringify(name)} — use an exact declared tool name`, name,
+          index.byName.has(name) ? "tool_namespace" : "tool_name"));
         continue;
       }
+      const entry = candidates[0]!;
       const expectedType = entry.tool.toolSearch ? "tool_search_call" : entry.tool.freeform ? "custom_tool_call" : "function_call";
       if (raw.type !== undefined && raw.type !== expectedType) {
         issues.push(issueFor(callIndex, `tool requires type ${expectedType}`, name, "tool_kind"));
         continue;
       }
-      // Untyped, unnamespaced legacy calls remain readable; never infer a namespace from a name.
+      // Untyped legacy calls remain readable. Payloads are validated, never repaired.
       const args = entry.tool.freeform && typeof raw.input === "string"
         ? { input: raw.input } : raw.arguments;
       const fields = entry.tool.freeform && raw.input !== undefined
@@ -285,12 +299,13 @@ export function parseNativeToolCallReply(text: string, tools: readonly CodexTool
         toolSearch: entry.tool.toolSearch === true,
         arguments: structuredClone(args),
       });
+      if (!hasNamespace && entry.tool.namespace !== undefined) namespaceCompletions += 1;
     }
   }
   if (blocks.length > 0 && calls.length === 0 && issues.length === 0) {
     issues.push(issueFor(null, "tool-call block contained no calls — omit the block entirely when no tool is needed", undefined, "empty_block"));
   }
-  return { calls, issues, visibleText: visibleText.trim(), blockCount: blocks.length };
+  return { calls, issues, visibleText: visibleText.trim(), blockCount: blocks.length, namespaceCompletions };
 }
 
 /**
@@ -329,14 +344,15 @@ export function formatNativeToolCallCorrection(
 export function nativeToolCallContractLines(): string[] {
   return [
     "Codex executes the supplied tools under its own sandbox and approvals. This page only returns call decisions.",
-    'Return calls in one fenced codex_tool_calls JSON block: {"calls":[{"type":"function_call","namespace":"<original namespace, if any>","name":"<original name>","arguments":{...}}]}.',
+    'Return calls in one fenced codex_tool_calls JSON block: {"calls":[{"type":"function_call","namespace":"<namespace from declaration>","name":"<original name>","arguments":{...}}]}.',
     "The call block encodes tool calls only. Preserve any user-facing progress update or tool preamble required by the active Codex task as ordinary reply text before the block; the block does not replace that message. Keep private reasoning private, and never invent an execution result.",
-    'For custom tools use {"type":"custom_tool_call","namespace":"<original namespace, if any>","name":"<original name>","input":"<raw source>"}. For tool_search use type tool_search_call with name tool_search and arguments.',
+    'For custom tools use {"type":"custom_tool_call","namespace":"<namespace from declaration>","name":"<original name>","input":"<raw source>"}. For tool_search use type tool_search_call with name tool_search and arguments.',
     "Use the exact declared namespace, name and kind. A namespace group supplies its namespace to its children. Omit namespace only for a tool declared outside a namespace. Never combine namespace and name into an alias.",
+    "For every call to a namespaced tool, copy namespace and name separately from the current declaration, including after compaction and on follow-up turns. A summary or tool result mentioning only the name does not remove its declared namespace. An exact declared global identity remains valid without namespace. The bridge can restore an omitted namespace only from a sole current declaration with that exact name when no global identity matches; ambiguous unmatched names and explicit incorrect namespaces are rejected.",
     "The catalog describes top-level Codex tools. It does not declare members of exec's tools object. Inside exec use only the nested exports and globals declared by its original description or discovered from its runtime ALL_TOOLS; top-level tools do not imply nested exports.",
     "A requested capability may be deferred or available only through the declared exec gateway. If it is absent from the initial top-level catalog, use the supplied tool_search or exec discovery mechanism, if declared, before concluding it is unavailable. Discovery is itself an outer Codex call returned in a codex_tool_calls block; never invent tool names or schemas, and keep the original task permissions.",
     "Return custom exec source unchanged in input. Codex executes it; do not run it using this page's own tools or connector.",
-    "After returning a call block, wait for the matching Codex tool output before reporting its outcome. When no call is needed, return the requested answer without a call block.",
+    "Only original Codex function_call_output/custom_tool_call_output/tool_search_output items matched to their outer call_id prove a Codex execution or discovered capability. Webpage tool messages belong to a different runtime, even when their names are identical. After returning a call block, wait for the matching Codex tool output before reporting its outcome. When no call is needed, return the requested answer without a call block.",
     "JSON escaping is transport encoding only. Preserve raw custom input after JSON decoding, including newlines and backslashes.",
   ];
 }

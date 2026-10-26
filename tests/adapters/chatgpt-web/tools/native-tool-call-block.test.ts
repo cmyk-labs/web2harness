@@ -204,6 +204,72 @@ describe("parseNativeToolCallReply", () => {
     });
   });
 
+  test("preserves exact identities and restores only uniquely declared unmatched bare names", () => {
+    const namespaced = { ...execCommand, namespace: "functions" };
+    const other = { ...execCommand, namespace: "other" };
+    const call = { type: "function_call", name: "exec_command", arguments: { cmd: "echo fixture" } };
+    const reply = (value: unknown) => block(JSON.stringify({ calls: [value] }));
+    for (const catalog of [[namespaced], [namespaced, other]]) {
+      for (const invalid of [{ ...call, namespace: "unknown" }, { ...call, name: "functions.exec_command" },
+        { ...call, namespace: null }, { ...call, namespace: "" }, { ...call, namespace: 0 }]) {
+        const parsed = parseNativeToolCallReply(reply(invalid), catalog);
+        expect(parsed.calls).toEqual([]);
+        expect(parsed.issues).toHaveLength(1);
+      }
+      const missing = parseNativeToolCallReply(reply(call), catalog);
+      if (catalog.length === 1) {
+        expect(missing.issues).toEqual([]); expect(missing.namespaceCompletions).toBe(1);
+        expect(missing.calls[0]).toMatchObject({ namespace: "functions", name: call.name, arguments: call.arguments });
+      } else { expect(missing.calls).toEqual([]); expect(missing.issues[0]?.category).toBe("tool_namespace"); }
+      const valid = parseNativeToolCallReply(reply({ ...call, namespace: "functions" }), catalog);
+      expect(valid.issues).toEqual([]);
+      expect(valid.namespaceCompletions).toBe(0);
+      expect(valid.calls[0]).toMatchObject({ namespace: "functions", name: "exec_command", arguments: call.arguments });
+    }
+    const mixed = [execCommand, namespaced, other];
+    const global = parseNativeToolCallReply(reply(call), mixed);
+    expect(global.issues).toEqual([]); expect(global.namespaceCompletions).toBe(0);
+    expect(global.calls[0]?.wireName).toBe(toolIdentityKey(undefined, "exec_command"));
+    expect(global.calls[0]?.namespace).toBeUndefined();
+    const duplicateGlobal = parseNativeToolCallReply(reply(call), [...mixed, execCommand]);
+    expect(duplicateGlobal.calls).toEqual([]); expect(duplicateGlobal.issues[0]?.category).toBe("tool_namespace");
+    const invalidGlobalArguments = parseNativeToolCallReply(reply(call), [{ ...execCommand,
+      parameters: { type: "object", properties: { globalOnly: { type: "string" } }, required: ["globalOnly"], additionalProperties: false },
+    }, namespaced]);
+    expect(invalidGlobalArguments.calls).toEqual([]);
+    expect(invalidGlobalArguments.issues[0]?.category).toBe("arguments_schema");
+    expect(invalidGlobalArguments.namespaceCompletions).toBe(0);
+    for (const namespace of ["functions", "other"]) {
+      const parsed = parseNativeToolCallReply(reply({ ...call, ...(namespace ? { namespace } : {}) }), mixed);
+      expect(parsed.issues).toEqual([]);
+      expect(parsed.calls[0]?.wireName).toBe(toolIdentityKey(namespace, "exec_command"));
+      expect(parsed.calls[0]?.namespace).toBe(namespace);
+    }
+  });
+
+  test("namespace restoration preserves raw custom input and still rejects schema, kind, duplicate and stale declarations", () => {
+    const custom: CodexTool = { name: "apply_patch", namespace: "functions", description: "patch", freeform: true,
+      parameters: { type: "object", properties: { input: { type: "string" } }, required: ["input"], additionalProperties: false } };
+    const input = "*** Begin Patch\n*** Add File: fixture.txt\n+中文 \\ literal\n*** End Patch";
+    const raw = { type: "custom_tool_call", name: custom.name, input };
+    const text = block(JSON.stringify({ calls: [raw] }));
+    const parsed = parseNativeToolCallReply(text, [custom]);
+    expect(parsed.issues).toEqual([]); expect(parsed.namespaceCompletions).toBe(1);
+    expect(parsed.calls[0]).toMatchObject({ namespace: custom.namespace, arguments: { input } });
+    expect(JSON.parse(splitNativeToolCallBlocks(text).blocks[0]!.body).calls[0]).toEqual(raw);
+    for (const catalog of [[], [custom, custom], [custom, { ...custom, namespace: "other", freeform: false }]]) {
+      expect(parseNativeToolCallReply(text, catalog).issues).toHaveLength(1);
+    }
+    for (const bad of [{ ...raw, input: undefined }, { ...raw, input: 7 }, { ...raw, type: "function_call" }, { ...raw, extra: true }]) {
+      const rejected = parseNativeToolCallReply(block(JSON.stringify({ calls: [bad] })), [custom]);
+      expect(rejected.calls).toEqual([]); expect(rejected.issues).toHaveLength(1); expect(rejected.namespaceCompletions).toBe(0);
+    }
+    const duplicateExplicit = parseNativeToolCallReply(block(JSON.stringify({ calls: [{ ...raw, namespace: custom.namespace }] })), [custom, custom]);
+    expect(duplicateExplicit.calls).toEqual([]); expect(duplicateExplicit.issues[0]?.category).toBe("tool_namespace");
+    const badArguments = parseNativeToolCallReply(block(JSON.stringify({ calls: [{ name: execCommand.name, arguments: { cmd: 42 } }] })), [{ ...execCommand, namespace: "functions" }]);
+    expect(badArguments.issues[0]?.category).toBe("arguments_schema"); expect(badArguments.namespaceCompletions).toBe(0);
+  });
+
   test("tool_search call is flagged for the tool_search_call relay", () => {
     const parsed = parseNativeToolCallReply(
       block('{"calls":[{"name":"tool_search","arguments":{"query":"browser","limit":5}}]}'),

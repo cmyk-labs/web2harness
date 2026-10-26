@@ -38,11 +38,10 @@ import { ChatGptBrowserWorker } from "./browser/browser-worker";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity, priorChatGptAbortedTurnIds } from "./prompt/environment";
 import { CHATGPT_WEB_LUNA_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { handoffProtocol } from "../../../launcher/shared/handoff-protocol.cjs";
+import { nativeToolCorrections } from "./tools/native-tool-corrections";
 import {
-  formatNativeToolCallCorrection,
   parseNativeToolCallReply,
   nativeToolCallIssueDiagnostics,
-  splitNativeToolCallBlocks,
   type NativeToolCall,
 } from "./tools/native-tool-call-block";
 import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt } from "./prompt/compile";
@@ -370,40 +369,6 @@ function currentToolResults(parsed: CodexParsedRequest, session: ChatGptTurnSess
 
 /** Keep the Responses bridge alive during every awaited phase of a browser turn. */
 export const CHATGPT_WEB_ADAPTER_HEARTBEAT_MS = 10_000;
-
-/**
- * Native-tools corrective feedback. A malformed codex_tool_calls block never enters the Responses
- * history; instead the turn fails retryably and the next browser attempt for the same Codex turn
- * replays this correction alongside the transport contract. The retry budget bounds the loop and a
- * successful reply clears the entry, so stale feedback can never leak into later rounds.
- */
-const NATIVE_TOOL_CALL_CORRECTION_TTL_MS = 10 * 60_000;
-const nativeToolCallCorrections = new Map<string, { text: string; updatedAt: number }>();
-
-function recordNativeToolCallCorrection(retryKey: string, answer: string, issues: ReturnType<typeof parseNativeToolCallReply>["issues"]): void {
-  const failedBlockText = splitNativeToolCallBlocks(answer)
-    .blocks.map(block => block.body)
-    .join("\n")
-    .slice(0, 4_000);
-  nativeToolCallCorrections.set(retryKey, {
-    text: formatNativeToolCallCorrection(issues, failedBlockText),
-    updatedAt: Date.now(),
-  });
-}
-
-function peekNativeToolCallCorrection(retryKey: string): string | undefined {
-  const entry = nativeToolCallCorrections.get(retryKey);
-  if (!entry) return undefined;
-  if (Date.now() - entry.updatedAt >= NATIVE_TOOL_CALL_CORRECTION_TTL_MS) {
-    nativeToolCallCorrections.delete(retryKey);
-    return undefined;
-  }
-  return entry.text;
-}
-
-function clearNativeToolCallCorrection(retryKey: string): void {
-  nativeToolCallCorrections.delete(retryKey);
-}
 
 /** Locally minted call ids are opaque to Codex; uniqueness per emission is the only wire rule. */
 function nativeToolCallId(): string {
@@ -1391,7 +1356,7 @@ export function createChatGptWebAdapter(
         }
         const traceId = chatGptWebTraceId(provider, parsed);
         const nativeToolCallCorrection = nativeToolsTurn
-          ? peekNativeToolCallCorrection(retryKey)
+          ? nativeToolCorrections.peek(retryKey)
           : undefined;
         const preservedFinal = chatGptTurnSessions.find(`${executionNamespace}:${chatGptTurnExecutionKey(parsed)}`);
         const session = (preservedFinal?.runtime.handoff?.result?.terminal.kind === "final" ? preservedFinal : undefined)
@@ -1507,7 +1472,7 @@ export function createChatGptWebAdapter(
                 transformation: "native_tool_blocks_v1", complete: true,
               });
               chatGptWebTurnRetryPolicy.clear(retryKey);
-              clearNativeToolCallCorrection(retryKey);
+              nativeToolCorrections.clear(retryKey);
               deliveryState = "emitting";
               failureDetail = { category: "observer_write" };
               queueDeliveryState = "write_failed";
@@ -1522,6 +1487,9 @@ export function createChatGptWebAdapter(
               catch (error) { parsedReply.issues.push({ callIndex: null, category: "batch_constraints", problem: error instanceof Error ? error.message : String(error) }); }
             }
             if (parsedReply.calls.length > 0 && parsedReply.issues.length === 0) {
+              if (parsedReply.namespaceCompletions > 0) diagnosticEvent("info", "browser.native_tool_namespace_completed", {
+                traceId: session.traceId, count: parsedReply.namespaceCompletions, contract,
+              });
               const requests = parsedReply.calls.map(nativeBrokerRequest);
               const events: AdapterEvent[] = [];
               if (parsedReply.visibleText.length > 0) {
@@ -1539,7 +1507,7 @@ export function createChatGptWebAdapter(
               failureDetail = { category: "native_tool_contract", ...nativeToolCallIssueDiagnostics(parsedReply.issues) };
               queueDeliveryState = "validation_failed";
               if (session.runtime.contextResyncAttempted) throw contextResyncError("context_resync_failed", provider.chatgptWeb?.uiLanguage);
-              recordNativeToolCallCorrection(retryKey, answer, parsedReply.issues);
+              nativeToolCorrections.record(retryKey, answer, parsedReply.issues);
               throw new ChatGptWebAdapterError(
                 "ChatGPT returned a tool-call block that could not be relayed to Codex",
                 { status: 502, errorType: "server_error", code: "native_tool_call_invalid", retryable: true },
