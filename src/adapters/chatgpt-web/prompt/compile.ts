@@ -15,7 +15,8 @@ import { type CodexAssistantContentPart, type CodexContentPart, type CodexMessag
 import { COMPACT_PROMPT, isReadableCompactionSummaryText } from "../../../responses/compaction";
 import { modelToolChoice } from "../../../responses/tool-choice";
 import { CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "../model";
-import { compiledChatGptWebMessagesFit } from "./input-tokens";
+import { chatGptWebStageMessageFits, compiledChatGptWebMessagesFit } from "./input-tokens";
+import { stageContext } from "./staged-context";
 
 export interface ChatGptWebPromptImage {
   ref: string;
@@ -32,6 +33,8 @@ export interface CompiledChatGptWebPrompt {
   skillFiles?: ChatGptSkillFile[];
   /** Complete task context, sent once as a UTF-8 attachment. */
   contextFile?: ChatGptContextFile;
+  /** Earlier context records sent as acknowledged messages before `text`, in order. */
+  stages?: string[];
   /** Oldest history items removed by native-style compaction fit recovery; absent on normal turns. */
   trimmedCompactionMessages?: number;
 }
@@ -44,6 +47,8 @@ export interface CompileChatGptWebPromptOptions {
   captureLunaCheckpoint?: boolean;
   experimentalSkillAttachments?: boolean;
   experimentalContextFiles?: boolean;
+  /** Stage a context beyond one browser message across acknowledged messages before using a file. */
+  stagedContext?: boolean;
   /**
    * Manual Zero Risk transport keeps ChatGPT model/effort selection and prompt submission under the
    * user's control. The browser bridge may open the owned tab and copy this prompt, but it never
@@ -376,14 +381,16 @@ export function compileChatGptWebPrompt(
     // ChatGPT's link lexer can backtrack on bracketed JSON containing code fences
     // (upstream 473f80c). Escape only the wire representation: JSON decoding keeps
     // all source values, keys, literal backslashes and historical handles intact.
-    const envelopeJson = JSON.stringify({ version: CONTEXT_TRANSPORT_VERSION, transport_context: transportContext, ...sourceEnvelope })
-      .replaceAll("`", "\\u0060");
-    const text = [
+    const envelope = { version: CONTEXT_TRANSPORT_VERSION, transport_context: transportContext, ...sourceEnvelope };
+    const encode = (value: unknown) => JSON.stringify(value).replaceAll("`", "\\u0060");
+    const envelopeJson = encode(envelope);
+    const promptText = (contextJson: string, stagedNote: string[] = []) => [
       "Act as the model for the following Codex request, preserving its original instructions and using the separate bridge protocol only to transport output.",
       "<codex_context_json>",
-      envelopeJson,
+      contextJson,
       "</codex_context_json>",
       "<codex_bridge_protocol>",
+      ...stagedNote,
       ...sharedContract,
       ...skillContract,
       ...(manualControl && images.length ? ["Each image attachment_ref identifies the corresponding original image the user manually attached to this ChatGPT message. Report a missing image before acting on it."] : []),
@@ -397,12 +404,21 @@ export function compileChatGptWebPrompt(
       ...transportResume,
       "</codex_bridge_protocol>",
     ].join("\n");
+    const text = promptText(envelopeJson);
     // ChatGPT reads an attached context file through excerpt retrieval, which can leave the model
     // without parts of the task. The prompt stays inline whenever it fits one browser message (a
-    // compaction prompt also within its JSON budget); only a larger prompt becomes a file.
-    const fitsInline = () => compiledChatGptWebMessagesFit({ text, images, ...attachments }, parsed.modelId, mode.effort, capabilities)
-      && !(parsed._compactionRequest && chatGptPromptJsonBytes(text) > CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET);
-    if (contextFilesEnabled && Buffer.byteLength(envelopeJson, "utf8") > CHATGPT_CONTEXT_FILE_THRESHOLD_BYTES && !fitsInline()) {
+    // compaction prompt also within its JSON budget). A larger context is staged across several
+    // messages; only one that does not fit those becomes a file.
+    const withinCompactionBudget = (message: string) => !parsed._compactionRequest
+      || chatGptPromptJsonBytes(message) <= CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET;
+    const finalFits = (message: string) => withinCompactionBudget(message)
+      && compiledChatGptWebMessagesFit({ text: message, images, ...attachments }, parsed.modelId, mode.effort, capabilities);
+    if (contextFilesEnabled && Buffer.byteLength(envelopeJson, "utf8") > CHATGPT_CONTEXT_FILE_THRESHOLD_BYTES && !finalFits(text)) {
+      const staged = options?.stagedContext && !options.estimateOnly ? stageContext({
+        envelope, encode, finalText: promptText, finalFits,
+        stageFits: stage => withinCompactionBudget(stage) && chatGptWebStageMessageFits(stage, parsed.modelId, mode.effort, capabilities),
+      }) : undefined;
+      if (staged) return { text: staged.text, stages: staged.stages, images, ...attachments };
       const contextFile = createContextFile(envelopeJson);
       const reference = [
         "<codex_context_file>",

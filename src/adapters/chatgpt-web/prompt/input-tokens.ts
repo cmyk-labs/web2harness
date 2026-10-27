@@ -7,7 +7,7 @@ import { estimateTokens } from "../../../lib/token-estimate";
 import type { CompiledChatGptWebPrompt } from "./compile";
 
 export function compiledChatGptWebMessages(compiled: CompiledChatGptWebPrompt): string[] {
-  return [compiled.text];
+  return [...(compiled.stages ?? []), compiled.text];
 }
 
 export function compiledChatGptWebMaxMessageChars(compiled: CompiledChatGptWebPrompt): number {
@@ -38,6 +38,27 @@ export function compiledChatGptWebMessagesFit(
   const { browserMessageTokenLimit, browserComposerCharLimit } = resolveChatGptWebTransportLimits(modelId, effort, capabilities);
   return (browserComposerCharLimit === undefined || compiledChatGptWebMaxMessageChars(compiled) <= browserComposerCharLimit)
     && (browserMessageTokenLimit === undefined || estimateCompiledChatGptWebMessageTokens(compiled, modelId) <= browserMessageTokenLimit);
+}
+
+/** Staged context messages only carry context; the selected mode answers the final message. */
+export const CHATGPT_WEB_STAGE_EFFORT: ChatGptWebAdapterEffort = "low";
+
+/**
+ * Whether one staged context message fits both the low-effort mode that sends it and the selected
+ * mode, so the worker's check of the largest compiled message holds for every stage.
+ */
+export function chatGptWebStageMessageFits(
+  text: string,
+  modelId: string,
+  effort: ChatGptWebAdapterEffort,
+  capabilities: ChatGptWebAccountCapabilities,
+): boolean {
+  if (modelId !== CHATGPT_WEB_BACKEND_MODEL) return true;
+  return [CHATGPT_WEB_STAGE_EFFORT, effort].every(mode => {
+    const { browserMessageTokenLimit, browserComposerCharLimit } = resolveChatGptWebTransportLimits(modelId, mode, capabilities);
+    return (browserComposerCharLimit === undefined || text.length <= browserComposerCharLimit)
+      && (browserMessageTokenLimit === undefined || estimateTokens(text, modelId) <= browserMessageTokenLimit);
+  });
 }
 
 export function estimateCompiledChatGptWebInputTokens(
