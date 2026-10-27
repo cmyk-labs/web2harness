@@ -1545,7 +1545,7 @@ describe("ChatGPT outer-native harness v4", () => {
           errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false,
         });
         const failure = events.at(-1);
-        expect(failure?.type === "error" ? failure.message : "").toContain("enable Context as File");
+        expect(failure?.type === "error" ? failure.message : "").toContain("enable the context file fallback");
         expect(events.some(event => event.type === "tool_call_start" || event.type === "text_delta")).toBeFalse();
       }
       expect(preparations).toBe(1);

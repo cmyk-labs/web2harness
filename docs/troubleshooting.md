@@ -388,9 +388,9 @@ On Windows, setup installs an explicitly quoted shell command with a small share
 
 ### Web compaction reports `context_length_exceeded`
 
-**Check:** the complete compaction input exceeds the inline browser transport budget. Web2Harness preserves the original context and reports a non-retryable error; reconnecting the same request replays that error without another browser submission.
+**Check:** the complete compaction input cannot be staged within six browser messages (more parts, or one record larger than a part) and the context file fallback is off. Web2Harness preserves the original context and reports a non-retryable error; reconnecting the same request replays that error without another browser submission.
 
-**Action:** explicitly enable **Context as File** for a supported model, or reduce context through Codex, then retry. Web2Harness does not enable file transport automatically or trim history to fit. Confirm that compaction completes and the task continues before treating the issue as resolved.
+**Action:** explicitly turn on the context file fallback for a supported model, or reduce context through Codex, then retry. Web2Harness does not enable the file fallback automatically or trim history to fit. Confirm that compaction completes and the task continues before treating the issue as resolved.
 
 ### Native compaction returns `404 Not Found`
 

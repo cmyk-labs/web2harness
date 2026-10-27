@@ -92,8 +92,8 @@ Setup options:
   --restart-service            Explicitly restart this project's daemon after an update
   --login                      Refresh the stored ChatGPT login even if one exists
   --auto-approve-tool-calls    Opt in to per-call browser clicks on "Allow once" prompts
-  --context-files              Send large context as one file (experimental)
-  --no-context-files           Send context inline
+  --context-files              Send context that cannot be staged as one file (default)
+  --no-context-files           Never upload a context file; staging still applies
   --web-context-budget         Compact before one browser message fills (default)
   --standard-context-budget    Use the native Codex context window
   --context-triple-budget      Opt into three times the native window (requires context files)

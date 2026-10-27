@@ -560,8 +560,9 @@ export function createChatGptWebAdapter(
           ? { nativeToolCallCorrection: hooks.nativeToolCallCorrection }
           : {}),
         experimentalContextFiles,
-        // MCP Bridge attaches its connector to every message, so it keeps the context file.
-        ...(experimentalContextFiles && !mode.localTools ? { stagedContext: true } : {}),
+        // Staging is always available; the preference controls only the file fallback. MCP Bridge
+        // attaches its connector to every message, so it keeps the context file.
+        ...(!mode.localTools ? { stagedContext: true } : {}),
       };
     };
     // Estimated size of the last prepared prompt, which is the one the browser sent.

@@ -51,8 +51,8 @@ function conversation(count: number, words: number, compaction = false): CodexPa
     context: { systemPrompt: ["Keep the user's original constraints."], messages: Array.from({ length: count }, (_, i) => ({
       role: "user" as const, content: `record ${i} ${"word ".repeat(words)}`, timestamp: i + 1 })) } };
 }
-const compile = (parsed: CodexParsedRequest, stagedContext = true) =>
-  compileChatGptWebPrompt(parsed, pro, undefined, { experimentalContextFiles: true, stagedContext });
+const compile = (parsed: CodexParsedRequest, stagedContext = true, experimentalContextFiles = true) =>
+  compileChatGptWebPrompt(parsed, pro, undefined, { experimentalContextFiles, stagedContext });
 
 test("a context beyond one Pro message is staged within every message limit instead of becoming a file", () => {
   // Ten records of ~12k tokens exceed the 103,000-token Pro message limit.
@@ -71,6 +71,19 @@ test("a context beyond one Pro message is staged within every message limit inst
 
 test("a context needing more than six messages falls back to the context file", () => {
   expect(compile(conversation(60, 12_000)).contextFile).toBeDefined();
+}, 60_000);
+
+test("staging does not depend on the context file fallback, which only replaces an unstageable context", () => {
+  const staged = compile(conversation(10, 12_000), true, false);
+  expect(staged.contextFile).toBeUndefined();
+  expect(staged.stages!.length).toBeGreaterThanOrEqual(1);
+  const compaction = compile(conversation(12, 4_000, true), true, false);
+  expect(compaction.stages!.length).toBeGreaterThanOrEqual(1);
+  // Without the fallback, an unstageable context stays inline and the browser rejects it as too large.
+  const unstageable = compile(conversation(60, 12_000), true, false);
+  expect(unstageable.contextFile).toBeUndefined();
+  expect(unstageable.stages).toBeUndefined();
+  expect(compiledChatGptWebMessagesFit(unstageable, "gpt-5.6-sol", "high", pro)).toBeFalse();
 }, 60_000);
 
 test("compaction stages keep every message within its JSON budget", () => {

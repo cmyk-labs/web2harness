@@ -46,8 +46,9 @@ export interface CompileChatGptWebPromptOptions {
   estimateOnly?: boolean;
   captureLunaCheckpoint?: boolean;
   experimentalSkillAttachments?: boolean;
+  /** Fall back to one context file when a context cannot be staged; never used for a context that can. */
   experimentalContextFiles?: boolean;
-  /** Stage a context beyond one browser message across acknowledged messages before using a file. */
+  /** Stage a context beyond one browser message across acknowledged messages. */
   stagedContext?: boolean;
   /**
    * Manual Zero Risk transport keeps ChatGPT model/effort selection and prompt submission under the
@@ -408,17 +409,19 @@ export function compileChatGptWebPrompt(
     // ChatGPT reads an attached context file through excerpt retrieval, which can leave the model
     // without parts of the task. The prompt stays inline whenever it fits one browser message (a
     // compaction prompt also within its JSON budget). A larger context is staged across several
-    // messages; only one that does not fit those becomes a file.
+    // messages; only one that does not fit those becomes a file, and only when the file fallback is on.
     const withinCompactionBudget = (message: string) => !parsed._compactionRequest
       || chatGptPromptJsonBytes(message) <= CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET;
     const finalFits = (message: string) => withinCompactionBudget(message)
       && compiledChatGptWebMessagesFit({ text: message, images, ...attachments }, parsed.modelId, mode.effort, capabilities);
-    if (contextFilesEnabled && Buffer.byteLength(envelopeJson, "utf8") > CHATGPT_CONTEXT_FILE_THRESHOLD_BYTES && !finalFits(text)) {
+    if ((options?.stagedContext || contextFilesEnabled)
+      && Buffer.byteLength(envelopeJson, "utf8") > CHATGPT_CONTEXT_FILE_THRESHOLD_BYTES && !finalFits(text)) {
       const staged = options?.stagedContext && !options.estimateOnly ? stageContext({
         envelope, encode, finalText: promptText, finalFits,
         stageFits: stage => withinCompactionBudget(stage) && chatGptWebStageMessageFits(stage, parsed.modelId, mode.effort, capabilities),
       }) : undefined;
       if (staged) return { text: staged.text, stages: staged.stages, images, ...attachments };
+      if (!contextFilesEnabled) return { text, images, ...attachments };
       const contextFile = createContextFile(envelopeJson);
       const reference = [
         "<codex_context_file>",
@@ -437,7 +440,7 @@ export function compileChatGptWebPrompt(
   if (!options?.estimateOnly && parsed._compactionRequest && !compiled.contextFile
     && chatGptPromptJsonBytes(compiled.text) > CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET) {
     throw new ChatGptWebAdapterError(
-      "Complete Codex compaction input exceeds the browser transport budget; enable Context as File or reduce context through Codex. No history was trimmed.",
+      "Complete Codex compaction input exceeds the browser transport budget; enable the context file fallback or reduce context through Codex. No history was trimmed.",
       { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
     );
   }
