@@ -381,7 +381,7 @@ Responses usage is host-estimated (`estimated: true`), not a provider billing re
 | Automatic route/account policy | Explicit visible-message token cap | Inline character cap |
 | --- | ---: | ---: |
 | Sol Instant without Pro capability | No separate cap; context preflight applies | 211,256 |
-| Sol Medium/High/available Extra High without Pro capability | No separate cap; context preflight applies | 1,048,572 |
+| Sol Medium/High/available Extra High without Pro capability | No separate cap; context preflight applies | 500,000 |
 | Pro-account Sol Instant | 103,000 | 545,000 |
 | Pro-account Sol Medium/High/available Extra High | 103,000 | 500,000 |
 | GPT-5.6 Sol Pro or GPT-6 Pro | 104,000 | 1,635,000 |

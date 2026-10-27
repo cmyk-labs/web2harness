@@ -381,7 +381,7 @@ Responses用量由宿主估算（`estimated: true`），不是平台计费回执
 | 自动路由／账户策略 | 明确的可见消息 token 上限 | 内联字符上限 |
 | --- | ---: | ---: |
 | 未具备 Pro 能力的 Sol Instant | 无独立上限；仍检查总上下文 | 211,256 |
-| 未具备 Pro 能力的 Sol Medium／High／可用 Extra High | 无独立上限；仍检查总上下文 | 1,048,572 |
+| 未具备 Pro 能力的 Sol Medium／High／可用 Extra High | 无独立上限；仍检查总上下文 | 500,000 |
 | Pro 账户的 Sol Instant | 103,000 | 545,000 |
 | Pro 账户的 Sol Medium／High／可用 Extra High | 103,000 | 500,000 |
 | GPT-5.6 Sol Pro 或 GPT-6 Pro | 104,000 | 1,635,000 |

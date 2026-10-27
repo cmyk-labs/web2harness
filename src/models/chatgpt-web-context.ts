@@ -15,7 +15,9 @@ export const CHATGPT_WEB_CONTEXT_BUDGET_MULTIPLIER = budgetOptions.tripleMultipl
 
 /** Independent visible-message transport limits; file transport does not expand these. */
 export const CHATGPT_WEB_INSTANT_COMPOSER_CHAR_LIMIT = 211_256;
-export const CHATGPT_WEB_MEDIUM_HIGH_COMPOSER_CHAR_LIMIT = 1_048_572;
+// miuuyy/codex-chatgpt-web rechecked Plus with GPT-6 on 2026-10-08: 500,001 characters reached the
+// model; 530,000 were rejected with message_length_exceeds_limit even at 67k tokens.
+export const CHATGPT_WEB_MEDIUM_HIGH_COMPOSER_CHAR_LIMIT = 500_000;
 export const CHATGPT_WEB_PRO_STANDARD_MESSAGE_TOKEN_LIMIT = 103_000;
 export const CHATGPT_WEB_PRO_MODEL_MESSAGE_TOKEN_LIMIT = 104_000;
 export const CHATGPT_WEB_PRO_INSTANT_COMPOSER_CHAR_LIMIT = 545_000;
