@@ -196,6 +196,40 @@ test("a resync request from a new conversation with the complete context is term
   } finally { await f.close(); }
 });
 
+// 600,000 characters exceed the 500,000-character Pro reasoning composer, so they leave the inline transport.
+const beyondOneMessage = [{ role: "user", content: "word ".repeat(120_000) }];
+
+test("an unreadable complete context beyond one message asks Codex to compact instead of resending", async () => {
+  const f = await fixture([requestResync], "en", { reportReuse: true });
+  try {
+    const parsed = request(randomUUID(), beyondOneMessage);
+    const events = await f.run(parsed);
+    expect(events.find(e => e.type === "error")).toMatchObject({ retryable: false, code: "context_length_exceeded" });
+    expect(JSON.stringify(events)).not.toContain("Resynchronizing task context");
+    expect(f.turns).toHaveLength(1);
+    expect(await f.run(parsed)).toEqual(events);
+    expect(f.turns).toHaveLength(1);
+  } finally { await f.close(); }
+}, 30_000);
+
+test("a resync whose complete resend is beyond one message and still unreadable asks Codex to compact", async () => {
+  const f = await fixture([requestResync, requestResync], "zh-CN", { reportReuse: true });
+  try {
+    const thread = randomUUID();
+    const previous = request(thread, beyondOneMessage);
+    const ns = chatGptWebExecutionNamespace(f.provider);
+    const key = chatGptConversationKey(previous, ns)!;
+    rememberRetainedConversationSource(previous, ns, key);
+    f.retain(key);
+    const events = await f.run(request(thread, [...beyondOneMessage, { role: "assistant", content: "Earlier reply" }, { role: "user", content: "Continue" }]));
+    expect(f.envelopes.map(e => e.transport_context.mode)).toEqual(["append", "complete"]);
+    expect(events.find(e => e.type === "error")).toMatchObject({ retryable: false, code: "context_length_exceeded",
+      message: expect.stringContaining("压缩上下文") });
+    expect(JSON.stringify(events)).toContain("正在重新同步");
+    expect(f.turns).toHaveLength(2);
+  } finally { await f.close(); }
+}, 30_000);
+
 test("a resync request from a continued conversation still recovers once in a new conversation", async () => {
   const thread = randomUUID();
   const input = [{ role: "user", content: "Start" }];

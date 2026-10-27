@@ -49,6 +49,17 @@ export function contextResyncError(
   { status: 502, errorType: "server_error", code, retryable: false, ...(cause === undefined ? {} : { cause }) });
 }
 
+/**
+ * The complete context exceeded one browser message and the model still could not read it.
+ * Codex records its context as full and compacts before the next request, which can fit again.
+ */
+export function contextResyncOverflowError(language: Language = "en"): ChatGptWebAdapterError {
+  return new ChatGptWebAdapterError(language === "zh-CN"
+    ? "完整上下文超过单条网页消息，网页模型仍无法完整读取。本轮未交付工具调用；Codex 将在下一次请求前压缩上下文。"
+    : "The complete context exceeds one Web message and the Web model still could not read all of it. No tools were delivered for this round; Codex compacts its context before the next request.",
+  { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false });
+}
+
 /** Only a standalone current-response control block is actionable, never quoted task data.
  * Accept both authored fences and ChatGPT DOM's detached/escaped language label. */
 export function parseContextResyncReply(answer: string, requestId: string, language: Language = "en"): ResyncReason | undefined {

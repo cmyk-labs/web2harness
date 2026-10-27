@@ -53,7 +53,7 @@ import { ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey,
 import { estimateChatGptWebUsage } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./prompt/thread-environment";
 import { savedChatTask } from "./conversation/saved-chat-task";
-import { contextResyncError, contextResyncProgress, contextResyncReplayCandidate, parseContextResyncReply } from "./conversation/context-resync";
+import { contextResyncError, contextResyncOverflowError, contextResyncProgress, contextResyncReplayCandidate, parseContextResyncReply } from "./conversation/context-resync";
 import { ChatGptExternalTurnProgress } from "./tools/turn-progress";
 import {
   canonicalizeCompactionHandoff,
@@ -798,12 +798,19 @@ export function createChatGptWebAdapter(
       const language = provider.chatgptWeb?.uiLanguage ?? "en";
       let resyncAttempted = false;
       let resyncId = randomBytes(24).toString("hex");
-      const prepareWith = async (input: CodexParsedRequest) => ({
-        ...compileChatGptWebPrompt(input, turnCapabilities, undefined, {
+      // Whether the last prepared prompt exceeded one browser message and left the inline transport.
+      let preparedBeyondMessage = false;
+      const prepareWith = async (input: CodexParsedRequest) => {
+        const compiled = compileChatGptWebPrompt(input, turnCapabilities, undefined, {
           ...compileOptionsFor(), ...(resyncEnabled ? { contextResyncId: resyncId } : {}),
-        }),
-        release: () => {},
-      });
+        });
+        preparedBeyondMessage = compiled.contextFile !== undefined;
+        return { ...compiled, release: () => {} };
+      };
+      // Resending a complete context that the model could not read cannot help. A context beyond one
+      // message needs Codex compaction; a smaller one is reported as a failed resynchronization.
+      const unreadableContextError = () => preparedBeyondMessage
+        ? contextResyncOverflowError(language) : contextResyncError("context_resync_failed", language);
       const runBrowser = async (): Promise<string> => {
         for (;;) {
           browserAbort.signal.throwIfAborted();
@@ -850,12 +857,12 @@ export function createChatGptWebAdapter(
             if (reason) {
               await releaseRetainedConversation?.();
               browserAbort.signal.throwIfAborted();
-              if (resyncAttempted) throw contextResyncError("context_resync_failed", language);
+              if (resyncAttempted) throw unreadableContextError();
               if (attemptReused === false) {
                 // A new conversation already received the complete current context. Sending the
                 // same context to another new conversation cannot supply what the model lacked.
                 diagnosticEvent("info", "browser.context_resync", { traceId, reason, attempt: 0, outcome: "not_repeated" });
-                throw contextResyncError("context_resync_failed", language);
+                throw unreadableContextError();
               }
               resyncAttempted = true;
               diagnosticEvent("info", "browser.context_resync", { traceId, reason, attempt: 1 });
@@ -884,6 +891,8 @@ export function createChatGptWebAdapter(
         if (!resyncAttempted || browserAbort.signal.aborted
           || (error instanceof ChatGptWebAdapterError && ["client_cancelled", "queue_cancelled", "context_resync_invalid", "context_resync_failed"].includes(error.code))) throw error;
         await releaseRetainedConversation?.();
+        // A complete resend beyond what the transport carries is resolved by Codex compaction.
+        if (error instanceof ChatGptWebAdapterError && error.code === "context_length_exceeded") throw error;
         throw contextResyncError("context_resync_failed", language, error);
       }), browserAbort, compactionStages);
       const runtime: ChatGptTurnRuntime = {
