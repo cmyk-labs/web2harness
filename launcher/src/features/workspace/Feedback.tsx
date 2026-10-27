@@ -27,7 +27,7 @@ export function Feedback({
       aria-live="polite"
     >
       <span className="status-dot status-success" aria-hidden="true" />
-      <span>{notice.text}</span>
+      <span>{typeof notice.text === "string" ? notice.text : t(notice.text.zh, notice.text.en)}</span>
       <button
         type="button"
         aria-label={t("关闭提示", "Dismiss notification")}

@@ -195,14 +195,14 @@ export function useConnectionSetup(p: WorkspaceProps) {
       clearDraftDetails();
       setNotice(
         draft === "mcp-bridge"
-          ? t(
-              "配置已应用。接下来完成连接器绑定与检查。",
-              "Configuration applied. Continue with connector binding and checks.",
-            )
-          : t(
-              "配置已应用。请在 Codex 刷新模型目录。",
-              "Configuration applied. Refresh the model catalog in Codex.",
-            ),
+          ? {
+              zh: "配置已应用。接下来完成连接器绑定与检查。",
+              en: "Configuration applied. Continue with connector binding and checks.",
+            }
+          : {
+              zh: "配置已应用。请在 Codex 刷新模型目录。",
+              en: "Configuration applied. Refresh the model catalog in Codex.",
+            },
       );
     });
   const verify = () =>

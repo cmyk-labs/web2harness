@@ -11,7 +11,7 @@ function size(bytes: number) {
 export function Storage({ api, language, busy }: { api: LauncherApi; language: Language; busy: boolean }) {
   const t = translate(language);
   const [usage, setUsage] = useState<StorageUsage | null>(null);
-  const [working, setWorking] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
+  const [working, setWorking] = useState(false), [error, setError] = useState(""), [cleared, setCleared] = useState(false);
   useEffect(() => {
     let disposed = false;
     setWorking(true);
@@ -21,10 +21,10 @@ export function Storage({ api, language, busy }: { api: LauncherApi; language: L
   }, [api]);
   async function run(clear = false) {
     if (working || (clear && busy)) return;
-    setWorking(true); setError(""); setNotice("");
+    setWorking(true); setError(""); setCleared(false);
     try {
       setUsage(await (clear ? api.clearCaches() : api.storageUsage()));
-      if (clear) setNotice(t("网页资源和代码缓存已清理，登录状态与站点数据已保留。", "Web resources and code caches cleared. Sign-in and site data were preserved."));
+      if (clear) setCleared(true);
     } catch (error) { setError(String(error)); }
     finally { setWorking(false); }
   }
@@ -47,6 +47,6 @@ export function Storage({ api, language, busy }: { api: LauncherApi; language: L
       <Button disabled={working || busy || !usage} onClick={() => void run(true)}>{t("清理缓存", "Clear caches")}</Button>
       <p>{t("任务空闲时可清理，不会退出登录。", "Clear caches when tasks are idle. You will stay signed in.")}</p>
     </div>
-    {notice && <p role="status">{notice}</p>}
+    {cleared && <p role="status">{t("网页资源和代码缓存已清理，登录状态与站点数据已保留。", "Web resources and code caches cleared. Sign-in and site data were preserved.")}</p>}
   </div>;
 }

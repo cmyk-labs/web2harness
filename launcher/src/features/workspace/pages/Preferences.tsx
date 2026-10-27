@@ -39,7 +39,7 @@ export function Preferences(p: WorkspaceProps) {
       if (state) updateState(state);
       await refresh();
       setMessage(runtime && state && Object.keys(state.pendingSettings ?? {}).length
-        ? t("偏好已保存，待应用。", "Preferences saved; waiting to be applied.") : t("偏好已更新", "Preferences updated"));
+        ? { zh: "偏好已保存，待应用。", en: "Preferences saved; waiting to be applied." } : { zh: "偏好已更新", en: "Preferences updated" });
     } catch (error) {
       setError(String(error));
     } finally {

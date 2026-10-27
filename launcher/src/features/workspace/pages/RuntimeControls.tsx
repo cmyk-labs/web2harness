@@ -8,7 +8,7 @@ import { Feedback } from "../Feedback";
 import { interactionName, modeName, translate } from "../labels";
 import { workspaceBusy, workspaceReady, workspaceTone } from "../status";
 import type { WorkspaceProps } from "../types";
-import { useFeedback } from "../useFeedback";
+import { useFeedback, type FeedbackText } from "../useFeedback";
 import { RequestQueue } from "../RequestQueue";
 
 export function RuntimeControls(props: WorkspaceProps) {
@@ -27,9 +27,12 @@ const {
   const language = snapshot.state.language ?? "en";
   const t = translate(language);
   const copy = copyFor(language);
+  // Both languages, so a notice already shown follows a language switch.
+  const notice = (key: "turnsCancelled" | "integrationRemoved"): FeedbackText =>
+    ({ zh: copyFor("zh-CN")[key], en: copyFor("en")[key] });
   const [working, setWorking] = useState<"cancel" | "remove" | null>(null);
   const pending = useRef(false);
-  const [notice, showNotice, dismissNotice] = useFeedback();
+  const [shown, showNotice, dismissNotice] = useFeedback();
   const operationRunning = operation?.status === "running";
   const controlsDisabled = !licensed || snapshot.startup.status !== "ready" || !!working || operationRunning;
   const removalDisabled = controlsDisabled || workspaceBusy(browser, operation);
@@ -56,7 +59,7 @@ const {
 
   async function run(
     action: "cancel" | "remove",
-    execute: () => Promise<string | null>,
+    execute: () => Promise<FeedbackText | null>,
   ) {
     if (pending.current || (action === "remove" ? removalDisabled : controlsDisabled)) return;
     pending.current = true;
@@ -128,13 +131,14 @@ const {
             disabled={controlsDisabled}
             onClick={() => void run("cancel", async () => {
               await api.cancelTurns();
-              return copy.turnsCancelled;
+              return notice("turnsCancelled");
             })}
           >
             {working === "cancel" ? t("正在取消…", "Cancelling…") : copy.cancelTurns}
           </Button>
         </Row>
       </div>
+      <RequestQueue {...props} />
       <Section title={t("集成管理", "Integration management")} />
       <div className="panel">
         {snapshot.profile === "development" ? (
@@ -158,7 +162,7 @@ const {
                 const result = await api.uninstallIntegration();
                 if (result.cancelled) return null;
                 updateState(result.state);
-                return copy.integrationRemoved;
+                return notice("integrationRemoved");
               })}
             >
               {working === "remove" ? t("正在处理…", "Processing…") : copy.uninstallIntegration}
@@ -166,9 +170,8 @@ const {
           </Row>
         )}
       </div>
-      <RequestQueue {...props} />
-      {notice && (
-        <Feedback key={notice.id} notice={notice} dismiss={dismissNotice} t={t} />
+      {shown && (
+        <Feedback key={shown.id} notice={shown} dismiss={dismissNotice} t={t} />
       )}
     </>
   );

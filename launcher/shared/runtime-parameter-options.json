@@ -10,7 +10,7 @@
   },
   "requestScheduling": {
     "defaults": { "maxConcurrent": 4, "queueTimeoutMinutes": 30, "minSendIntervalSeconds": 3 },
-    "queueTimeoutChoices": [5, 10, 15, 30, 60]
+    "queueTimeoutChoices": [5, 10, 15, 30, 60, 120]
   },
   "choices": {
     "retainedTabTarget": [5, 8, 12, 16],
@@ -18,7 +18,7 @@
     "stallMinutes": [2, 5, 10, 15, 30],
     "attachmentMinutes": [2, 3, 5, 10],
     "maxRetries": [0, 1, 2, 3],
-    "manualSubmitSeconds": [60, 120, 300],
+    "manualSubmitSeconds": [60, 120, 300, 600],
     "manualCompactionSubmitSeconds": [120, 300, 600]
   }
 }

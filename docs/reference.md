@@ -73,7 +73,7 @@ Edit the independent **Runtime parameters → Request scheduling** page and choo
 | Parameter | Default | Choices | Application |
 | --- | --- | --- | --- |
 | Concurrent Web turns | 4 | 1–5 | Applies to new dispatches; lowering it does not terminate running work |
-| Queue timeout | 30 minutes | 5, 10, 15, 30, 60 minutes | Determines the deadline of newly queued requests only |
+| Queue timeout | 30 minutes | 5, 10, 15, 30, 60, 120 minutes | Determines the deadline of newly queued requests only |
 | Minimum send interval | 3 seconds | Integer 1–60 seconds | Controls actual automatic-send permits, not manual clicks |
 
 Sessions, models, main agents and child agents sharing one Launcher browser environment use the same queue. DEV and production are independent. Standalone managed Chrome uses a separate profile-owned queue with the same scheduler implementation, defaults and ranges; it does not join or control the Launcher queue. Fair dispatch rotates sessions and prioritizes requests waiting at least 60 seconds. Each queue allows at most 64 waiting requests and a 256 MiB estimated waiting-body budget, separate from the [HTTP body budget](#http-body-limits). Neither budget is a process memory cap or a Codex child-agent limit. Resource overflow fails explicitly.
@@ -95,7 +95,7 @@ The same **Runtime parameters** form also saves the following Launcher-owned set
 | Web inactivity timeout | 15 minutes | 2, 5, 10, 15, 30 | Adapter silence watchdog; not the total duration of a task. |
 | Attachment processing timeout | 5 minutes | 2, 3, 5, 10 | Automatic mode only. Per-file, per-attempt upload/processing confirmation. An explicit ordinary failure gets one attachment retry after 3 seconds; explicit HTTP 429 quota errors return immediately. Input readiness, card visibility and send readiness have independent limits. |
 | Failure retry limit | 3 retries | 0, 1, 2, 3 | Collapsed Advanced settings. Additional attempts after the first, only for explicitly retryable failures. Zero disables those retries; transport reconnects are not new attempts. |
-| Manual request submission timeout | 60 seconds | 60, 120, 300 | Manual mode only; time to paste, send and confirm submission. |
+| Manual request submission timeout | 60 seconds | 60, 120, 300, 600 | Manual mode only; time to paste, send and confirm submission. |
 | Manual compaction submission timeout | 120 seconds | 120, 300, 600 | Manual mode only; independent of the subsequent compaction generation period. |
 
 Execution values are captured for new requests; an existing retry sequence keeps its original limit. Retention duration is captured when a tab next becomes retained; editing it does not shorten existing deadlines. Manual submission retries keep the original deadline, which ends once submission is confirmed. Waiting-for-tool-result tabs retain their separate 24-hour protection and the total task-tab ceiling remains 32. Reclaiming a tab does not delete ChatGPT history or sign out, but continuation may need to rebuild its page/context.

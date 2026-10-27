@@ -59,3 +59,7 @@
 
 .queue-mcp-status, .queue-mcp-status > div { display: grid; gap: 6px; overflow-wrap: anywhere; }
 .queue-mcp-status > div { margin-top: 8px; }
+.runtime-hint { margin: -6px 0 12px; font-size: var(--text-sm); }
+.settings-save-bar { position: sticky; bottom: 0; z-index: 2; padding: 12px 20px 2px; border-top: 1px solid var(--color-border); background: var(--color-background-surface); }
+.settings-save-bar.is-dirty { border-top: 1px solid var(--color-border-accent); }
+.settings-save-state { color: var(--color-text-primary); font-weight: 600; margin-right: auto; }

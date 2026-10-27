@@ -7,6 +7,7 @@ import { openRequestLogs } from "./diagnostic-navigation";
 import { Section } from "./controls";
 import { translate } from "./labels";
 import "./pages/queue.css";
+import type { FeedbackText } from "./useFeedback";
 
 export function useQueueStatus(api: LauncherApi) {
   const [status, setStatus] = useState<RequestQueueStatus | null>(null);
@@ -96,7 +97,7 @@ export function RequestQueue({ api, snapshot, navigate }: WorkspaceProps) {
   const [query, setQuery] = useState<QueueQuery>({ state: "active", limit: 50, offset: 0 });
   const [search, setSearch] = useState("");
   const [page, setPage] = useState<(QueuePage & { snapshotId: string }) | null>(null);
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState<FeedbackText>("");
   const [loadError, setLoadError] = useState("");
   const [working, setWorking] = useState(false);
   const [refresh, setRefresh] = useState(0);
@@ -135,7 +136,7 @@ export function RequestQueue({ api, snapshot, navigate }: WorkspaceProps) {
     if (working || !available || (["resume", "recover"].includes(action) && !licensed)) return;
     const recoveryToken = confirmRecovery ?? undefined;
     setWorking(true); setNotice(""); setConfirmWaiting(false); setConfirmRecovery(null);
-    try { await api.controlQueue(action, id, recoveryToken); setNotice(t("操作已受理", "Action accepted")); setRefresh(value => value + 1); }
+    try { await api.controlQueue(action, id, recoveryToken); setNotice({ zh: "操作已受理", en: "Action accepted" }); setRefresh(value => value + 1); }
     catch (error) { setNotice(String(error)); }
     finally { setWorking(false); }
   }
@@ -162,10 +163,10 @@ export function RequestQueue({ api, snapshot, navigate }: WorkspaceProps) {
       <form className="queue-filters" onSubmit={event => { event.preventDefault(); changeQuery({ search }); }}>
         <label>{t("状态", "State")}<select aria-label={t("状态", "State")} value={query.state} onChange={event => changeQuery({ state: event.target.value as QueueQuery["state"] })}>{[["active", t("活动任务", "Active")], ["queued", t("排队中", "Queued")], ["running", t("执行中", "Running")], ["ended", t("已结束", "Finished")], ["failed", t("失败", "Failed")], ["cancelled", t("已取消", "Cancelled")], ["timed-out", t("超时", "Timed out")]].map(([value, text]) => <option key={value} value={value}>{text}</option>)}</select></label>
         <label>{t("Codex 会话", "Codex session")}<select aria-label={t("Codex 会话", "Codex session")} disabled={!available || !page?.groups.length} value={page?.groups.includes(query.groupId ?? "") ? query.groupId : ""} onChange={event => changeQuery({ groupId: event.target.value || undefined })}><option value="">{t("全部", "All")}</option>{page?.groups.map(group => <option key={group} value={group} title={group}>{sessionLabel(group)}</option>)}</select></label>
-        <label>{t("搜索", "Search")}<input value={search} onChange={event => setSearch(event.target.value)} maxLength={256} placeholder={t("任务、会话或模型", "Task, session or model")} /></label>
+        <label>{t("搜索", "Search")}<input value={search} onChange={event => setSearch(event.target.value)} maxLength={256} placeholder={t("任务、Codex 会话或模型", "Task, Codex session or model")} /></label>
         <Button type="submit">{t("查询", "Search")}</Button><Button type="button" onClick={() => { snapshotId.current = undefined; changeQuery({ search }); setRefresh(value => value + 1); }}>{t("刷新", "Refresh")}</Button>
       </form>
-      <div className="queue-feedback" role="status">{confirmWaiting ? <div className="queue-actions"><span>{t("取消全部排队任务？正在执行的任务不受影响。", "Cancel all waiting tasks? Running tasks will continue.")}</span><Button onClick={() => void control("cancel-waiting")}>{t("确认取消", "Confirm")}</Button><Button onClick={() => setConfirmWaiting(false)}>{t("返回", "Back")}</Button></div> : error || loadError || notice}</div>
+      <div className="queue-feedback" role="status">{confirmWaiting ? <div className="queue-actions"><span>{t("取消全部排队任务？正在执行的任务不受影响。", "Cancel all waiting tasks? Running tasks will continue.")}</span><Button onClick={() => void control("cancel-waiting")}>{t("确认取消", "Confirm")}</Button><Button onClick={() => setConfirmWaiting(false)}>{t("返回", "Back")}</Button></div> : error || loadError || (typeof notice === "string" ? notice : t(notice.zh, notice.en))}</div>
       <div className="queue-table-scroll"><table className="queue-table"><thead><tr>{[t("状态", "State"), t("Codex 会话／任务", "Codex session / task"), t("模型", "Model"), t("等待时长", "Wait"), t("执行时长", "Run"), t("操作", "Action")].map(label => <th key={label}>{label}</th>)}</tr></thead><tbody>
         {available && !loadError && page?.items.map(item => <tr key={item.id}><td>{t(...labels[item.state])}
           {item.state === "succeeded" && item.mode === "native-tools" && <small title={t("写出仅表示响应回调已返回，不代表 Codex 已接收或执行工具。", "Written means the response callback returned; it does not confirm Codex receipt or tool execution.")}>

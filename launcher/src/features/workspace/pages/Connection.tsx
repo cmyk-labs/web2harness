@@ -712,7 +712,7 @@ export function Connection(p: WorkspaceProps) {
                     void navigator.clipboard
                       .writeText(model.id)
                       .then(() =>
-                        setNotice(t("模型 ID 已复制", "Model ID copied")),
+                        setNotice({ zh: "模型 ID 已复制", en: "Model ID copied" }),
                       )
                       .catch((error) =>
                         setFailure({ step: "models", message: String(error) }),

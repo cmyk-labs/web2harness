@@ -1,12 +1,14 @@
 import { useCallback, useRef, useState } from "react";
 
-export type FeedbackNotice = { text: string; id: number };
+/** Localized notices are translated when shown, so a language switch also updates them. */
+export type FeedbackText = string | { zh: string; en: string };
+export type FeedbackNotice = { text: FeedbackText; id: number };
 
 export function useFeedback() {
   const [notice, setNotice] = useState<FeedbackNotice | null>(null);
   const sequence = useRef(0);
   const show = useCallback(
-    (text: string) => setNotice(text ? { text, id: ++sequence.current } : null),
+    (text: FeedbackText) => setNotice(text ? { text, id: ++sequence.current } : null),
     [],
   );
   const dismiss = useCallback(

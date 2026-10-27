@@ -148,13 +148,13 @@ export function RuntimeParameters(p: WorkspaceProps) {
     } catch (error) { setFeedback(String(error)); setFailed(true); return false; }
     finally { saving.current = false; setWorking(false); }
   }
-  usePageNavigationGuard({ dirty: changed, canSave: valid && changed && !(runtimeChanged && contextBusy), busy: working, save,
-    discard: () => {
-      setDraft(stateDraft(snapshot.state));
-      setParameterEdits({});
-      setBaseline({ settings: stateDraft(snapshot.state), revision: snapshot.state.requestSchedulingRevision });
-      try { localStorage.removeItem(draftKey); } catch { /* best effort */ }
-    } });
+  const discard = () => {
+    setDraft(stateDraft(snapshot.state));
+    setParameterEdits({});
+    setBaseline({ settings: stateDraft(snapshot.state), revision: snapshot.state.requestSchedulingRevision });
+    try { localStorage.removeItem(draftKey); } catch { /* best effort */ }
+  };
+  usePageNavigationGuard({ dirty: changed, canSave: valid && changed && !(runtimeChanged && contextBusy), busy: working, save, discard });
   const parameter = (key: keyof ExecutionParameters, title: string, description: string, unit: string) => (
     <Row key={key} title={title} description={description}>
       <select aria-label={title} disabled={working} value={draft.runtimeParameters[key]}
@@ -195,7 +195,8 @@ export function RuntimeParameters(p: WorkspaceProps) {
     <PageIntro title={t("运行参数", "Runtime parameters")} subtitle={t("设置所有 Codex 会话共享的调度、等待、上下文与对话参数。", "Scheduling, waiting, context and conversation settings shared by all Codex sessions.")} />
     <PendingSettings p={p} disabled={working || changed} />
     <form className="panel queue-settings" onSubmit={event => { event.preventDefault(); void save(); }}>
-      <Section title={t("请求调度", "Request scheduling")} />
+      <Section title={t("请求调度", "Request scheduling")}
+        meta={<Button type="button" onClick={() => p.navigate("runtime-controls")}>{t("查看任务队列", "View task queue")}</Button>} />
       <Row title={t("Web 同时执行数", "Concurrent Web turns")} description={t("所有 Codex 会话共享，超出后排队。", "Shared by all Codex sessions. Additional requests wait in the queue.")}>
         <select aria-label={t("Web 同时执行数", "Concurrent Web turns")} disabled={working} value={draft.maxConcurrent} onChange={event => setDraft({ ...draft, maxConcurrent: Number(event.target.value) })}>
           {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>{value}</option>)}
@@ -203,7 +204,7 @@ export function RuntimeParameters(p: WorkspaceProps) {
       </Row>
       <Row title={t("排队超时", "Queue timeout")} description={t("超过期限仍未开始的请求将结束。", "Requests expire if they have not started by this deadline.")}>
         <select aria-label={t("排队超时", "Queue timeout")} disabled={working} value={draft.queueTimeoutMinutes} onChange={event => setDraft({ ...draft, queueTimeoutMinutes: Number(event.target.value) })}>
-          {[5, 10, 15, 30, 60].map(value => <option key={value} value={value}>{value} {t("分钟", "minutes")}</option>)}
+          {parameterOptions.requestScheduling.queueTimeoutChoices.map(value => <option key={value} value={value}>{value} {t("分钟", "minutes")}</option>)}
         </select>
       </Row>
       <Row title={t("最小发送间隔", "Minimum send interval")} description={t("自动发送的最短间隔；手动点击不受此项限制。", "Minimum interval between automatic sends; manual clicks are not controlled.")}>
@@ -211,6 +212,9 @@ export function RuntimeParameters(p: WorkspaceProps) {
       </Row>
       <Section title={t("标签页自动回收", "Automatic tab cleanup")} />
       {parameter("retainedTabTarget", t("标签页保留数量", "Tab retention target"), t("达到目标后，新任务优先回收旧的空闲标签；执行中或等待工具结果的页面受保护，实际数量可能超过目标。", "New tasks reclaim older idle tabs at this target. Running tabs and tabs awaiting tool results are protected, so the actual count may be higher."), t("个", "tabs"))}
+      {draft.runtimeParameters.retainedTabTarget <= draft.maxConcurrent && <p className="muted runtime-hint">{t(
+        "保留数量不大于同时执行数时，已完成的对话页很快会被回收，下一条消息需要重新发送完整上下文。",
+        "With a retention target no higher than the concurrent Web turns, completed conversation pages are reclaimed quickly and the next message resends the complete context.")}</p>}
       {parameter("idleTabMinutes", t("空闲标签保留时间", "Idle tab retention"), t("已完成且没有等待工具结果的标签，按最后任务活动计时；仅查看页面不会延长保留时间。", "Applies to completed tabs without pending tool results, measured from task activity. Viewing a tab does not extend its retention."), t("分钟", "minutes"))}
       <Section title={t("执行等待", "Execution waiting")} />
       {parameter("stallMinutes", t("网页无进展超时", "Web inactivity timeout"), t("持续没有收到运行进展时结束等待；不是整个任务的时长上限。", "Ends the wait when no runtime progress arrives. This does not limit total task duration."), t("分钟", "minutes"))}
@@ -282,10 +286,15 @@ export function RuntimeParameters(p: WorkspaceProps) {
       </details>
       <div className="queue-settings-footer">
         <p className="muted">{t("修改不打断已有任务。执行等待用于新请求，保留时间用于下一次进入空闲的标签；排队超时仅用于新入队请求。", "Changes do not interrupt running tasks. Execution waits apply to new requests, retention to newly idle tabs, and queue timeout to newly queued requests.")}</p>
+      </div>
+      {/* A direct child of the form, so it stays in view while the long form scrolls. */}
+      <div className={`settings-save-bar${changed ? " is-dirty" : ""}`}>
         {runtimeChanged && contextBusy && <p className="muted" role="status">{t("任务进行中，上下文与对话设置需在任务空闲时保存。", "Tasks are running; save context and conversation settings when tasks are idle.")}</p>}
-        <div className="queue-actions"><Button type="submit" disabled={working || !changed || !valid || (runtimeChanged && contextBusy)}>{working
+        <div className="queue-actions">{changed && <span className="settings-save-state">{t("有未保存的修改", "Unsaved changes")}</span>}
+          <Button type="submit" disabled={working || !changed || !valid || (runtimeChanged && contextBusy)}>{working
           ? runtimeChanged ? t("正在应用并重启运行服务…", "Applying and restarting the runtime…") : t("保存中…", "Saving…")
           : t("保存设置", "Save settings")}</Button>
+          {changed && <Button type="button" disabled={working} onClick={() => { discard(); setFeedback(""); setFailed(false); }}>{t("撤销修改", "Revert changes")}</Button>}
           <Button type="button" disabled={working} onClick={() => {
             // Settings unavailable in manual interaction keep their current values.
             setDraft({ ...defaults, ...(manual ? { budget: draft.budget, contextFiles: draft.contextFiles, freshConversation: draft.freshConversation } : {}) });

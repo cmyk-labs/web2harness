@@ -13,6 +13,25 @@ export async function runRuntimeParametersSmoke({ context, origin, out, check, e
   const compaction = name => select(`${name} 自动压缩`).textContent();
   // The fixture account is Pro: the web-safe default publishes 111.2k windows compacting at 95k.
   const restarted = '已保存，运行服务已重启。请重启使用 Web 模型的 Codex，使新的上下文预算生效。';
+  check('Queue timeout offers 120 minutes', await select('排队超时').locator('option[value="120"]').count() === 1);
+  await page.locator('.content').evaluate(el => { el.scrollTop = 0; });
+  check('The save bar stays in view while the form scrolls', await page.locator('.settings-save-bar').evaluate(el => {
+    const bar = el.getBoundingClientRect(), view = document.querySelector('.content').getBoundingClientRect();
+    return getComputedStyle(el).position === 'sticky' && bar.bottom <= view.bottom + 1 && bar.top >= view.top;
+  }));
+  check('No retention hint while the tab target exceeds concurrency', await page.locator('.runtime-hint').count() === 0);
+  await select('Web 同时执行数').selectOption('5');
+  check('Retention hint and unsaved state appear when tabs do not exceed concurrency', await page.locator('.runtime-hint').count() === 1
+    && await page.getByText('有未保存的修改', { exact: true }).isVisible());
+  await page.getByRole('button', { name: '撤销修改', exact: true }).click();
+  check('Revert restores saved values and clears the unsaved state', await select('Web 同时执行数').inputValue() === '4'
+    && await page.locator('.runtime-hint').count() === 0 && await page.getByText('有未保存的修改', { exact: true }).count() === 0
+    && await page.getByRole('button', { name: '撤销修改', exact: true }).count() === 0);
+  await page.getByRole('button', { name: '查看任务队列', exact: true }).click();
+  await page.getByRole('region', { name: '运行控制', exact: true }).waitFor();
+  check('The scheduling section links to the task queue', await page.locator('.request-queue').count() === 1);
+  await page.getByRole('navigation').getByRole('button', { name: '运行参数', exact: true }).click();
+  await page.getByRole('region', { name: '运行参数', exact: true }).waitFor();
   const files = page.getByRole('switch',{name:'超长上下文用文件发送',exact:true});
   check('Web-safe budget is the default with read-only Pro values',
     await page.getByRole('radio',{name:'网页安全预算（推荐）',exact:true}).isChecked()
@@ -126,6 +145,7 @@ export async function runRuntimeParametersSmoke({ context, origin, out, check, e
   await page.screenshot({ path: out + '/parameters-zh.png', fullPage: true });
   await page.evaluate(() => window.__fixture.patch({ browserInteractionMode: 'manual' }));
   await select('普通请求提交超时').waitFor();
+  check('Manual request submission offers 600 seconds', await select('普通请求提交超时').locator('option[value="600"]').count() === 1);
   check('Manual submission defaults and supported controls are scoped', await select('普通请求提交超时').inputValue() === '60'
     && await select('压缩请求提交超时').inputValue() === '120' && await select('附件处理超时').count() === 0);
   check('Manual interaction explains its fixed budget and keeps only chat history editable',
