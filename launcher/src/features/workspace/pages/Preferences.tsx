@@ -1,6 +1,5 @@
 import { useLicense } from "../../licensing/LicenseContext";
 import { useState } from "react";
-import { Button } from "../../../components/Buttons";
 import { copyFor } from "../../../i18n";
 import type { LauncherState } from "../../../types";
 import { PageIntro, Row, Section, Toggle } from "../controls";
@@ -15,7 +14,7 @@ import { PendingSettings } from "../PendingSettings";
 type PreferenceKey = "keepRunningOnClose" | "showBrowserDuringTurns" | "autoStart" | "experimentalSkillAttachments";
 
 export function Preferences(p: WorkspaceProps) {
-  const { api, snapshot, updateState, setError, refresh, browser, operation, navigate } =
+  const { api, snapshot, updateState, setError, refresh, browser, operation } =
     p;
   const { active: licensed } = useLicense();
   const settings = settingsForEditing(snapshot.state);
@@ -67,13 +66,6 @@ export function Preferences(p: WorkspaceProps) {
         )}
       />
       <PendingSettings p={p} disabled={working !== null} />
-      <div className="note preferences-moved" role="note">
-        <p>{t(
-          "上下文预算、超长上下文用文件发送、ChatGPT 对话复用和历史记录，已移到“运行参数 → 上下文与对话”。",
-          "Context budget, Send oversized context as a file, ChatGPT conversation reuse and history are now in Runtime parameters → Context and conversations.",
-        )}</p>
-        <Button onClick={() => navigate("runtime-parameters")}>{t("前往运行参数", "Open Runtime parameters")}</Button>
-      </div>
       <Section title={t("窗口与启动", "Window & startup")} />
       <div className="panel">
         <Row

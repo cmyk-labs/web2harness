@@ -26,9 +26,8 @@ export async function runPendingSettingsSmoke({ context, origin, out, check, err
       const s = window.__fixture.state;
       return !s.keepRunningOnClose && !s.showBrowserDuringTurns && s.autoStart;
     }));
-    check(prefix + 'context and conversation settings point to Runtime parameters',
-      await page.getByRole('button', { name: t('前往运行参数', 'Open Runtime parameters'), exact: true }).isVisible()
-      && await page.getByRole('radiogroup', { name: t('ChatGPT 对话复用', 'ChatGPT conversation reuse'), exact: true }).count() === 0);
+    check(prefix + 'context and conversation settings are not on Preferences',
+      await page.getByRole('radiogroup', { name: t('ChatGPT 对话复用', 'ChatGPT conversation reuse'), exact: true }).count() === 0);
     const apply = page.getByRole('button', { name: t('应用已保存设置', 'Apply saved settings'), exact: true });
     await page.evaluate(() => window.__fixture.patch({ experimentalContextFiles: true }));
     await page.screenshot({ path: `${out}/preferences-${language}-${license}.png`, fullPage: true });

@@ -257,7 +257,7 @@ await pref('偏好设置');
 await page.evaluate(()=>window.__fixture.patch({codexRestartRequired:true,codexCatalogVerified:false}));
 check('Preferences does not repeat the model-catalog reminder',await page.getByText('配置已更新。请在 DEV Codex 中刷新模型目录；如果列表仍未更新，再重启对应的 DEV Codex 会话。',{exact:true}).count()===0);
 await page.evaluate(()=>window.__fixture.patch({codexRestartRequired:false,codexCatalogVerified:true}));
-check('Preferences relies on controls without a redundant mode summary',await page.locator('.content').getByRole('radiogroup',{name:'界面语言',exact:true}).count()===0&&await page.getByText('仅提供简体中文和英文。',{exact:true}).count()===0&&await page.locator('p.preference-summary').count()===0);check('Context and conversation settings moved to Runtime parameters',await page.getByRole('button',{name:'前往运行参数',exact:true}).isVisible()&&await page.getByRole('radiogroup',{name:'ChatGPT 对话复用'}).count()===0&&await page.getByRole('switch',{name:'超长上下文用文件发送',exact:true}).count()===0);
+check('Preferences relies on controls without a redundant mode summary',await page.locator('.content').getByRole('radiogroup',{name:'界面语言',exact:true}).count()===0&&await page.getByText('仅提供简体中文和英文。',{exact:true}).count()===0&&await page.locator('p.preference-summary').count()===0);check('Context and conversation settings moved to Runtime parameters',await page.getByRole('radiogroup',{name:'ChatGPT 对话复用'}).count()===0&&await page.getByRole('switch',{name:'超长上下文用文件发送',exact:true}).count()===0);
 const background=page.getByRole('switch',{name:'关闭窗口后在后台运行',exact:true});
 await background.click();
 await page.locator('.feedback').waitFor();

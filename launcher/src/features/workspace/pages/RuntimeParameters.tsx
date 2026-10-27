@@ -195,8 +195,7 @@ export function RuntimeParameters(p: WorkspaceProps) {
     <PageIntro title={t("运行参数", "Runtime parameters")} subtitle={t("设置所有 Codex 会话共享的调度、等待、上下文与对话参数。", "Scheduling, waiting, context and conversation settings shared by all Codex sessions.")} />
     <PendingSettings p={p} disabled={working || changed} />
     <form className="panel queue-settings" onSubmit={event => { event.preventDefault(); void save(); }}>
-      <Section title={t("请求调度", "Request scheduling")}
-        meta={<Button type="button" onClick={() => p.navigate("runtime-controls")}>{t("查看任务队列", "View task queue")}</Button>} />
+      <Section title={t("请求调度", "Request scheduling")} />
       <Row title={t("Web 同时执行数", "Concurrent Web turns")} description={t("所有 Codex 会话共享，超出后排队。", "Shared by all Codex sessions. Additional requests wait in the queue.")}>
         <select aria-label={t("Web 同时执行数", "Concurrent Web turns")} disabled={working} value={draft.maxConcurrent} onChange={event => setDraft({ ...draft, maxConcurrent: Number(event.target.value) })}>
           {[1, 2, 3, 4, 5].map(value => <option key={value} value={value}>{value}</option>)}
@@ -287,8 +286,7 @@ export function RuntimeParameters(p: WorkspaceProps) {
       <div className="queue-settings-footer">
         <p className="muted">{t("修改不打断已有任务。执行等待用于新请求，保留时间用于下一次进入空闲的标签；排队超时仅用于新入队请求。", "Changes do not interrupt running tasks. Execution waits apply to new requests, retention to newly idle tabs, and queue timeout to newly queued requests.")}</p>
       </div>
-      {/* A direct child of the form, so it stays in view while the long form scrolls. */}
-      <div className={`settings-save-bar${changed ? " is-dirty" : ""}`}>
+      <div className="settings-save-bar">
         {runtimeChanged && contextBusy && <p className="muted" role="status">{t("任务进行中，上下文与对话设置需在任务空闲时保存。", "Tasks are running; save context and conversation settings when tasks are idle.")}</p>}
         <div className="queue-actions">{changed && <span className="settings-save-state">{t("有未保存的修改", "Unsaved changes")}</span>}
           <Button type="submit" disabled={working || !changed || !valid || (runtimeChanged && contextBusy)}>{working

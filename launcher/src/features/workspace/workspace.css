@@ -1257,14 +1257,3 @@
 .workspace-ui .doctor-check { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; }
 .workspace-ui .doctor-check-details { margin-top: 8px; border-top: 0; }
 .workspace-ui .doctor-check-details summary { padding: 6px 0; }
-.workspace-ui .preferences-moved {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.workspace-ui .preferences-moved p {
-  margin: 0;
-  flex: 1 1 280px;
-}

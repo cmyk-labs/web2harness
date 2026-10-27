@@ -540,25 +540,22 @@ test("fresh-conversation snapshot uses runtime configuration and mode switching 
   assert.equal((await snapshot()).state.experimentalFreshConversationPerTurn, false);
 });
 
-test("Preferences points to the moved context and conversation settings without saving them", async () => {
+test("Preferences no longer owns context and conversation settings", async () => {
   const ts = require("typescript"), vm = require("node:vm");
   const preferences = ts.createSourceFile("Preferences.tsx", readRenderer("features/workspace/pages/Preferences.tsx"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const source = preferences.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "Preferences").getText(preferences).replace(/^export\s+/, "");
   const code = ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,jsxFactory:"element",jsxFragmentFactory:"Fragment"}}).outputText;
   const visit = tree => Array.isArray(tree) ? tree.flatMap(visit) : tree && typeof tree === "object" ? [tree,...visit(tree.children ?? [])] : [];
   for (const language of ["en","zh-CN"]) for (const manual of [false,true]) {
-    let navigated;
     const sandbox = {element:(type,props,...children)=>({type,props:props??{},children}),Fragment:'Fragment',useState:value=>[value,()=>{}],useFeedback:()=>[null,()=>{},()=>{}],translate:language=>(zh,en)=>language==='en'?en:zh,copyFor:()=>({skillAttachments:"Skills"}),workspaceBusy:()=>false};
     sandbox.useLicense = () => ({ active: true });
     sandbox.settingsForEditing = require("../../shared/pending-settings.cjs").settingsForEditing;
     sandbox.PendingSettings = "PendingSettings";
     for(const name of ['PageIntro','Section','Row','Toggle','Button'])sandbox[name]=name;
     vm.runInNewContext(code+'\nrender=Preferences;',sandbox);
-    const tree=sandbox.render({api:{},navigate:page=>navigated=page,snapshot:{startup:{status:"ready"},state:{language,browserInteractionMode:manual?'manual':'automatic',coreSetupComplete:true},urls:{},update:{}},updateState:()=>{},setError:()=>{},refresh:async()=>{}});
+    const tree=sandbox.render({api:{},snapshot:{startup:{status:"ready"},state:{language,browserInteractionMode:manual?'manual':'automatic',coreSetupComplete:true},urls:{},update:{}},updateState:()=>{},setError:()=>{},refresh:async()=>{}});
     const nodes=visit(tree);
     assert.equal(nodes.some(node=>node.type==='Segment'),false);
-    const pointer=nodes.find(node=>node.type==='Button' && node.children.includes(language==='en'?'Open Runtime parameters':'前往运行参数'));
-    assert.ok(pointer);pointer.props.onClick();assert.equal(navigated,'runtime-parameters');
     const skills=nodes.find(node=>node.type==='Toggle' && node.props.label==='Skills');
     assert.ok(skills);assert.equal(skills.props.disabled,manual);
   }
