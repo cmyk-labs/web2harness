@@ -197,7 +197,7 @@ Shell 入口脚本必须以 Git 模式 `100755` 提交。Linux 工作流在检�
 任何 MCP Bridge 测试前先核实 [DEV 隧道及连接器绑定](development.zh-CN.md#mcp-bridge-isolation)。原生工具证据不能证明 MCP Bridge 通过。
 
 - 配置已验证的独立连接器，运行 **Verify runtime**，完成一次真实本地工具任务；账户可用时再测 Pro。
-- 全新 setup 应提供两种交互模式并默认 With Automation。切到 Zero Risk 后重启 Codex，确认只有一个通用 Web 模型、保留对话只收到下一条提示词，并在压缩后的续接进入新手动对话前通过 MCP 完成压缩。
+- 全新 setup 应提供两种交互模式并默认自动交互。切到 Zero Risk 后重启 Codex，确认只有一个通用 Web 模型、保留对话只收到下一条提示词，并在压缩后的续接进入新手动对话前通过 MCP 完成压缩。
 - 检查复制的手动提示词：可包含当前 `request_id`，不得包含 surface nonce、capability token 或提示词级生命周期命令。切回 Automatic 后恢复账户可见目录。
 - 关闭活动启动器标签以取消，再单独使用启动器取消操作。取消后不得重建标签或让运行时持续忙碌。
 - 活动任务期间通过明确取消流程退出，重开后验证已保存浏览器会话与 Codex 路由仍有效。

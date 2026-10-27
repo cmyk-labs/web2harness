@@ -33,7 +33,7 @@ Defaults apply to new configurations; existing explicit settings follow the load
 | Codex integration | Managed route settings and integration journal for the selected Codex home | Setup, connection controls, and subagent protocol controls update the integration. Follow the client restart/catalog verification indication. |
 | Browser session | The selected browser profile and its authenticated ChatGPT session | Sign in through that profile. A configuration file does not grant account capabilities or supply a browser login. |
 
-In **Connection & Models**, selecting a tool mode changes the draft. **Apply configuration** runs setup. Preferences such as Context as File have their own controls and apply through the runtime controller. Finish or cancel active turns before changing runtime transport or interaction settings; the launcher rejects those changes while its browser is busy. Changes that alter the model catalog require the corresponding Codex client to refresh or restart.
+In **Connection & Models**, selecting a tool mode changes the draft. **Apply configuration** runs setup. Context and conversation settings save on **Runtime parameters** and apply through the runtime controller in one setup transaction; Preferences such as Skills as files apply individually. Finish or cancel active turns before changing runtime transport or interaction settings; the launcher rejects those changes while its browser is busy. Changes that alter the model catalog require the corresponding Codex client to refresh or restart.
 
 The CLI `setup` parser defaults to Native Tools whenever no mode flag is supplied, including when an existing configuration uses another mode. Specify the intended mode on each setup invocation. Existing optional preferences are generally preserved when neither member of their flag pair is supplied. `--auto-approve-tool-calls` is an exception: omitting it in the regular CLI setup supplies `false`.
 
@@ -551,7 +551,7 @@ The installed executable is `web2harness`. From a source checkout, replace it wi
 | `--tunnel-id ID`, `--runtime-key-file PATH` | Supply MCP Bridge credentials for the selected interaction path. |
 | `--saved-chats` / `--temporary-chats` | Set `useSavedChats`. |
 | `--fresh-conversation` / `--retained-conversation` | Set automatic conversation reuse. |
-| `--context-files` / `--no-context-files` | Set Context as File transport. |
+| `--context-files` / `--no-context-files` | Turn the context file fallback on or off; staging applies either way. |
 | `--web-context-budget` / `--standard-context-budget` / `--context-triple-budget` | Select the web-safe (default), standard or triple budget; triple requires file transport. |
 | `--skill-attachments` / `--inline-skills` | Set selected-skill attachment transport. |
 | `--zero-risk-pro` / `--zero-risk-default` | Add or remove the Pro-specific manual entry; only configurable in manual mode. |

@@ -33,7 +33,7 @@
 | Codex 集成 | 所选 Codex 目录的受管理路由设置及集成日志 | 配置流程、连接控制和子代理协议控制会更新集成。按客户端重启或模型目录验证提示操作。 |
 | 浏览器会话 | 所选浏览器配置及其已认证的 ChatGPT 会话 | 在该配置中登录。配置文件本身不会提供账户能力或浏览器登录状态。 |
 
-在「连接与模型」中选择工具模式只会修改待应用选项，点击「应用配置」后才运行配置流程。Context as File 等偏好有各自的控制项，通过运行时控制器生效。修改运行时传输或交互设置前，先完成或取消正在执行的回合；浏览器忙碌时，启动器会拒绝这些修改。模型目录发生变化时，对应 Codex 客户端需要刷新或重启。
+在「连接与模型」中选择工具模式只会修改待应用选项，点击「应用配置」后才运行配置流程。上下文与对话设置在**运行参数**中保存，通过运行时控制器在一次配置事务中生效；技能作为文件等偏好设置单独生效。修改运行时传输或交互设置前，先完成或取消正在执行的回合；浏览器忙碌时，启动器会拒绝这些修改。模型目录发生变化时，对应 Codex 客户端需要刷新或重启。
 
 CLI 的 `setup` 解析器在未传入模式参数时始终采用原生工具，即使现有配置使用其他模式。每次调用 setup 都应明确指定需要的模式。大多数可选偏好在未传入对应开关时保留现值；`--auto-approve-tool-calls` 是例外，常规 CLI setup 未提供此参数时会传入 `false`。
 
@@ -551,7 +551,7 @@ DEV 拒绝与生产数据目录重叠，使用独立浏览器登录及 Codex 主
 | `--tunnel-id ID`、`--runtime-key-file PATH` | 为所选交互路径提供 MCP Bridge 连接凭据。 |
 | `--saved-chats` / `--temporary-chats` | 设置 `useSavedChats`。 |
 | `--fresh-conversation` / `--retained-conversation` | 设置自动交互的会话复用。 |
-| `--context-files` / `--no-context-files` | 设置 Context as File 传输。 |
+| `--context-files` / `--no-context-files` | 开启或关闭上下文文件兜底；分段发送不受影响。 |
 | `--web-context-budget` / `--standard-context-budget` / `--context-triple-budget` | 选择网页安全（默认）、标准或三倍预算，三倍须先开启文件传输。 |
 | `--skill-attachments` / `--inline-skills` | 设置所选 skill 的附件传输。 |
 | `--zero-risk-pro` / `--zero-risk-default` | 添加或移除Pro专用手动模型条目；仅能在手动模式中配置。 |

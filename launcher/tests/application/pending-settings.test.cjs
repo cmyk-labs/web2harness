@@ -16,7 +16,9 @@ function fixture(t, status = "missing") {
   t.after(() => { if (fs.existsSync(filename)) fs.unlinkSync(filename); fs.rmdirSync(directory); });
   const stateStore = createStateStore(filename), effects = [];
   let ready = false, busy = false, failKey, expireAfter;
-  const license = { status: async () => ({ state: status }), assertActive: async () => {
+  const checks = { status: 0, assertActive: 0 };
+  const license = { status: async () => { checks.status++; return { state: status }; }, assertActive: async () => {
+    checks.assertActive++;
     if (status !== "active") throw new Error("license inactive");
   } };
   const queue = { snapshot: () => ({ configRevision: 1 }), updateSettings: async (settings, revision) => {
@@ -32,8 +34,15 @@ function fixture(t, status = "missing") {
       const state = stateStore.update({ [key]: value });
       if (key === expireAfter) status = "expired";
       return state;
+    },
+    applyPreferences: async patch => {
+      if (Object.hasOwn(patch, failKey)) throw new Error("apply failed");
+      effects.push(["preferences", patch]);
+      const state = stateStore.update(patch);
+      if (Object.hasOwn(patch, expireAfter)) status = "expired";
+      return state;
     } });
-  return { controller, stateStore, effects, license, filename, activate() { status = "active"; ready = true; },
+  return { controller, stateStore, effects, license, checks, filename, activate() { status = "active"; ready = true; },
     busy(value) { busy = value; }, fail(key) { failKey = key; }, expireAfter(key) { expireAfter = key; } };
 }
 
@@ -86,6 +95,15 @@ test("ready licensed preferences retain immediate application; not-ready saves s
   assert.equal(f.stateStore.read().useSavedChats, false);
   assert.deepEqual(f.stateStore.read().pendingSettings, {});
 });
+test("an immediate save launches the license verifier once", async t => {
+  const f = fixture(t, "active"); f.activate();
+  await f.controller.preference("useSavedChats", true);
+  assert.deepEqual(f.checks, { status: 1, assertActive: 0 });
+  const before = f.stateStore.read();
+  const result = await f.controller.queue({ ...before.requestScheduling, maxConcurrent: 2 }, before.requestSchedulingRevision);
+  assert.equal(result.applyState, "applied");
+  assert.deepEqual(f.checks, { status: 2, assertActive: 0 });
+});
 test("invalid input and stale concurrent saves preserve the accepted draft", async t => {
   const f = fixture(t), before = f.stateStore.read();
   await assert.rejects(f.controller.preference("keepRunningOnClose", true));
@@ -101,14 +119,15 @@ test("partial application and mid-apply expiry retain remaining settings for ret
   const f = fixture(t);
   await f.controller.preference("experimentalSkillAttachments", true);
   await f.controller.preference("useSavedChats", true);
-  f.activate(); f.expireAfter("experimentalSkillAttachments");
+  // Context and conversation settings apply first, together; single preferences follow.
+  f.activate(); f.expireAfter("useSavedChats");
   await assert.rejects(f.controller.apply(), /license/);
-  assert.equal(f.stateStore.read().experimentalSkillAttachments, true);
-  assert.equal(f.stateStore.read().useSavedChats, false);
-  assert.deepEqual(f.stateStore.read().pendingSettings, { useSavedChats: true });
-  f.activate(); f.fail("useSavedChats");
+  assert.equal(f.stateStore.read().useSavedChats, true);
+  assert.equal(f.stateStore.read().experimentalSkillAttachments, false);
+  assert.deepEqual(f.stateStore.read().pendingSettings, { experimentalSkillAttachments: true });
+  f.activate(); f.fail("experimentalSkillAttachments");
   await assert.rejects(f.controller.apply(), /apply failed/);
-  assert.deepEqual(f.stateStore.read().pendingSettings, { useSavedChats: true });
+  assert.deepEqual(f.stateStore.read().pendingSettings, { experimentalSkillAttachments: true });
   f.fail(null); f.busy(true); await assert.rejects(f.controller.apply(), /busy/);
   f.busy(false); await f.controller.apply();
   assert.deepEqual(f.stateStore.read().pendingSettings, {});
@@ -116,13 +135,45 @@ test("partial application and mid-apply expiry retain remaining settings for ret
 test("mode capabilities and context-file dependencies still constrain saved preferences", async t => {
   const f = fixture(t);
   await f.controller.preference("experimentalContextFiles", false);
-  await assert.rejects(f.controller.preference("experimentalContextTripleBudget", true), /Context as File/);
+  await assert.rejects(f.controller.preference("experimentalContextTripleBudget", true), /context file fallback/);
   assert.equal(settingsForEditing(f.stateStore.read()).experimentalContextTripleBudget, false);
   f.stateStore.update({ browserInteractionMode: "manual" });
   await assert.rejects(f.controller.preference("experimentalSkillAttachments", true), /Zero Risk/);
   await f.controller.preference("useSavedChats", true);
 });
 
+test("context and conversation settings save with the runtime parameters and apply in one setup run", async t => {
+  const f = fixture(t, "active"); f.activate();
+  const before = f.stateStore.read();
+  const preferences = { experimentalContextFiles: false, contextBudget: "standard", useSavedChats: true };
+  const result = await f.controller.settings(preferences, { ...before.requestScheduling, maxConcurrent: 2 },
+    before.requestSchedulingRevision, { ...before.runtimeParameters, maxRetries: 1 }, { maxRetries: "user" });
+  assert.equal(result.applyState, "applied");
+  assert.deepEqual(f.effects.map(([key]) => key), ["preferences", "parameters", "queue"]);
+  assert.deepEqual(f.effects[0][1], preferences);
+  assert.deepEqual(f.checks, { status: 1, assertActive: 0 });
+  assert.equal(f.stateStore.read().contextBudget, "standard");
+  await assert.rejects(f.controller.settings({ contextBudget: "triple" }, before.requestScheduling, f.stateStore.read().requestSchedulingRevision),
+    /context file fallback/);
+  await assert.rejects(f.controller.settings({ experimentalSkillAttachments: true }, before.requestScheduling, f.stateStore.read().requestSchedulingRevision),
+    /Invalid preference/);
+  f.stateStore.update({ browserInteractionMode: "manual" });
+  await assert.rejects(f.controller.settings({ experimentalFreshConversationPerTurn: true }, before.requestScheduling,
+    f.stateStore.read().requestSchedulingRevision), /Zero Risk/);
+});
+test("a deferred combined save keeps every value pending until one application", async t => {
+  const f = fixture(t), before = f.stateStore.read();
+  const result = await f.controller.settings({ contextBudget: "standard", experimentalFreshConversationPerTurn: true },
+    { ...before.requestScheduling, maxConcurrent: 2 }, before.requestSchedulingRevision);
+  assert.equal(result.applyState, "pending-activation");
+  assert.equal(f.effects.length, 0);
+  const edit = settingsForEditing(f.stateStore.read());
+  assert.equal(edit.contextBudget, "standard"); assert.equal(edit.experimentalFreshConversationPerTurn, true);
+  f.activate(); await f.controller.apply();
+  assert.deepEqual(f.effects.map(([key]) => key), ["preferences", "queue"]);
+  assert.deepEqual(f.effects[0][1], { contextBudget: "standard", experimentalFreshConversationPerTurn: true });
+  assert.deepEqual(f.stateStore.read().pendingSettings, {});
+});
 test("the context budget is a three-way pending preference applied after file transport", async t => {
   const f = fixture(t, "active");
   await assert.rejects(f.controller.preference("contextBudget", "double"), /Invalid preference/);
@@ -131,10 +182,11 @@ test("the context budget is a three-way pending preference applied after file tr
   await f.controller.preference("experimentalContextFiles", false);
   // Turning file transport off returns a pending triple budget to the web-safe default.
   assert.equal(settingsForEditing(f.stateStore.read()).contextBudget, "web");
-  await assert.rejects(f.controller.preference("contextBudget", "triple"), /Enable Context as File/);
+  await assert.rejects(f.controller.preference("contextBudget", "triple"), /context file fallback/);
   await f.controller.preference("contextBudget", "standard");
   f.activate(); await f.controller.apply();
-  assert.deepEqual(f.effects.map(([key]) => key), ["experimentalContextFiles", "experimentalContextTripleBudget", "contextBudget"]);
+  // One setup run; turning the file fallback off already clears the legacy triple flag.
+  assert.deepEqual(f.effects, [["preferences", { experimentalContextFiles: false, contextBudget: "standard" }]]);
   assert.equal(f.stateStore.read().contextBudget, "standard");
   assert.deepEqual(f.stateStore.read().pendingSettings, {});
 });

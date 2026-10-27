@@ -5,7 +5,7 @@ const UNLICENSED_CHANNELS = new Set([
   "launcher:license-status", "launcher:license-import", "launcher:snapshot", "launcher:workspace-status",
   "launcher:queue-status", "launcher:queue-query", "launcher:queue-control",
   "launcher:window-state", "launcher:sidebar-state", "launcher:set-language",
-  "launcher:autostart", "launcher:queue-settings", "launcher:context-files", "launcher:context-triple-budget",
+  "launcher:autostart", "launcher:queue-settings", "launcher:runtime-settings", "launcher:context-files", "launcher:context-triple-budget",
   "launcher:context-budget", "launcher:skill-attachments", "launcher:fresh-conversation-per-turn", "launcher:use-saved-chats",
   // Geometry does not activate the web view. Do not launch a verifier on every resize frame.
   "launcher:browser-bounds",

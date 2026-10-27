@@ -232,7 +232,7 @@ test("fixed budget choices use the setup transaction and preserve mode", async (
   fixture.host.runDevSetup = async () => { throw new Error("budget setup failed"); };
   await assert.rejects(fixture.host.setContextBudget(false), /budget setup failed/);
   await assert.rejects(fixture.host.setContextBudget(0), /Invalid context budget/);
-  await assert.rejects(devHostFor({ mode: "native-tools", experimentalContextFiles: false }).host.setContextBudget(true), /Enable Context as File/);
+  await assert.rejects(devHostFor({ mode: "native-tools", experimentalContextFiles: false }).host.setContextBudget(true), /context file fallback/);
 });
 
 test("Context as File uses the setup transaction and refreshes the production Codex catalog", async () => {
@@ -253,6 +253,40 @@ test("Context as File uses the setup transaction and refreshes the production Co
       "--context-files",
     ],
   });
+});
+
+test("context and conversation settings apply in one setup transaction", async () => {
+  const fixture = hostFor({ mode: "native-tools", experimentalContextFiles: true });
+  await fixture.host.setRuntimePreferences({ experimentalContextFiles: false, contextBudget: "standard",
+    experimentalFreshConversationPerTurn: true, useSavedChats: true });
+  assert.deepEqual(fixture.invocation(), {
+    name: "runtime-preferences",
+    args: [
+      "setup",
+      "--native-tools",
+      "--browser-host-descriptor",
+      "/runtime/launcher-browser.json",
+      "--automatic-browser-interaction",
+      "--acknowledge-unofficial",
+      "--replace-codex-route",
+      "--restart-service",
+      "--no-context-files",
+      "--standard-context-budget",
+      "--fresh-conversation",
+      "--saved-chats",
+    ],
+  });
+  const dev = devHostFor({ mode: "native-tools", experimentalContextFiles: true });
+  await dev.host.setRuntimePreferences({ useSavedChats: false });
+  assert.deepEqual(dev.invocation().args.slice(-1), ["--temporary-chats"]);
+  assert.equal(dev.invocation().args.includes("--replace-codex-route"), false);
+  await assert.rejects(dev.host.setRuntimePreferences({}), /No context or conversation settings/);
+  await assert.rejects(dev.host.setRuntimePreferences({ experimentalSkillAttachments: true }), /Invalid context or conversation setting/);
+  await assert.rejects(devHostFor({ mode: "native-tools" }).host.setRuntimePreferences({ contextBudget: "triple" }), /context file fallback/);
+  const manual = devHostFor({ mode: "mcp-bridge", browserInteractionMode: "manual" }, "manual");
+  await assert.rejects(manual.host.setRuntimePreferences({ experimentalFreshConversationPerTurn: true }), /Zero Risk/);
+  await manual.host.setRuntimePreferences({ useSavedChats: true });
+  assert.ok(manual.invocation().args.includes("--saved-chats"));
 });
 
 test("Context as File updates only the isolated DEV setup transaction", async () => {
@@ -1490,7 +1524,7 @@ test("context budget is explicit, disabled with transport, and transaction failu
   const enabled = await devHostFor({ mode: "native-tools" }).host.setContextFiles(true);
   assert.equal(enabled.budgetChanged, false);
   assert.equal(enabled.experimentalContextTripleBudget, false);
-  await assert.rejects(devHostFor({ mode: "native-tools" }).host.setContextTripleBudget(true), /Enable Context as File/);
+  await assert.rejects(devHostFor({ mode: "native-tools" }).host.setContextTripleBudget(true), /context file fallback/);
   await assert.rejects(devHostFor({ mode: "mcp-bridge", browserInteractionMode: "manual" }, "manual").host.setContextFiles(true), /Zero Risk/);
   fixture.host.runDevSetup = async () => { throw new Error("fixture setup failure"); };
   await assert.rejects(fixture.host.setContextTripleBudget(false), /fixture setup failure/);

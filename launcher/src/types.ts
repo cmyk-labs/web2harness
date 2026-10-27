@@ -246,16 +246,27 @@ export interface WorkspaceStatus {
   credentials: Record<BrowserInteractionMode, boolean>;
 }
 
+export interface QueueSaveResult {
+  state: LauncherState; persistedRevision: number; appliedRevision: number | null;
+  applyState: "applied" | "pending-start" | "pending-activation" | "apply-failed";
+}
+/** Context and conversation settings saved on the runtime parameters page. */
+export interface RuntimePreferences {
+  experimentalContextFiles?: boolean;
+  contextBudget?: ContextBudget;
+  experimentalFreshConversationPerTurn?: boolean;
+  useSavedChats?: boolean;
+}
 export interface LauncherApi {
   quit(): Promise<{ ok: boolean; message?: string }>;
   forceQuit(): Promise<{ ok: boolean; message?: string }>;
   onShutdownState(listener: (state: ShutdownState) => void): () => void;
   queueStatus(): Promise<RequestQueueStatus>;
   queryQueue(query?: QueueQuery & { snapshotId?: string }): Promise<QueuePage & { snapshotId: string }>;
-  saveQueueSettings(settings: RequestSchedulingSettings, expectedRevision: number, parameters?: RuntimeParameters, parameterEdits?: RuntimeParameterEdits): Promise<{
-    state: LauncherState; persistedRevision: number; appliedRevision: number | null;
-    applyState: "applied" | "pending-start" | "pending-activation" | "apply-failed";
-  }>;
+  saveQueueSettings(settings: RequestSchedulingSettings, expectedRevision: number, parameters?: RuntimeParameters, parameterEdits?: RuntimeParameterEdits): Promise<QueueSaveResult>;
+  /** Saves scheduling, runtime parameters and context/conversation settings with one setup run. */
+  saveRuntimeSettings(preferences: RuntimePreferences, settings: RequestSchedulingSettings, expectedRevision: number,
+    parameters?: RuntimeParameters, parameterEdits?: RuntimeParameterEdits): Promise<QueueSaveResult>;
   controlQueue(action: "pause" | "resume" | "recover" | "cancel" | "cancel-waiting" | "cancel-all", id?: string, recoveryToken?: string): Promise<QueueSnapshot>;
   licenseStatus(): Promise<import("../../src/licensing/schema").LicenseStatus>;
   importLicense(code: string): Promise<import("../../src/licensing/schema").LicenseStatus>;

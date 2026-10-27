@@ -106,13 +106,16 @@ try {
       await page.locator('.sidebar-nav').getByRole('button', { name: connection, exact: true }).click();
       await page.getByText(language === 'zh-CN' ? '尚未检测' : 'Not checked', { exact: true }).waitFor();
       await capture(`connection-${language}-${width}.png`);
+      const parameters = language === 'zh-CN' ? '运行参数' : 'Runtime parameters';
+      await page.locator('.sidebar-nav').getByRole('button', { name: parameters, exact: true }).click();
+      await page.getByRole('region', { name: parameters, exact: true }).waitFor();
+      const files = page.getByRole('switch', { name: language === 'zh-CN' ? '超长上下文用文件发送' : 'Send oversized context as a file', exact: true });
+      await page.locator('.context-budget-settings').scrollIntoViewIfNeeded();
+      check(language + '/' + width + ': files default on', await files.getAttribute('aria-checked') === 'true');
+      check(language + '/' + width + ': web-safe budget selected', await page.getByRole('radio', { name: language === 'zh-CN' ? '网页安全预算（推荐）' : 'Web-safe budget (recommended)', exact: true }).getAttribute('aria-checked') === 'true');
+      await capture(`parameters-${language}-${width}.png`);
       await page.locator('.sidebar-nav').getByRole('button', { name: preferences, exact: true }).click();
       await page.getByRole('region', { name: preferences, exact: true }).waitFor();
-      await page.locator('summary').filter({ hasText: language === 'zh-CN' ? '实验功能' : 'Experimental features' }).click();
-      const files = page.getByRole('switch', { name: language === 'zh-CN' ? '上下文文件传输（实验性）' : 'Context as File (Experimental)', exact: true });
-      await page.locator('.context-budget').scrollIntoViewIfNeeded();
-      check(language + '/' + width + ': files default on', await files.getAttribute('aria-checked') === 'true');
-      check(language + '/' + width + ': standard budget selected', await page.getByRole('radio', { name: language === 'zh-CN' ? '标准预算（默认）' : 'Standard (default)', exact: true }).getAttribute('aria-checked') === 'true');
       await capture(`preferences-${language}-${width}.png`);
     }
     await page.locator('.sidebar-nav').getByRole('button', { name: language === 'zh-CN' ? '概览' : 'Overview', exact: true }).click();

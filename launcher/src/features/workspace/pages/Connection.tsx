@@ -1,4 +1,4 @@
-import { type ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { useLicense } from "../../licensing/LicenseContext";
 import { Button } from "../../../components/Buttons";
 import { localizeRuntimeMessage } from "../../../i18n";
@@ -57,6 +57,8 @@ export function Connection(p: WorkspaceProps) {
     credentialsValid,
     canApply,
   } = useConnectionSetup(p);
+  // The Pro profile reruns setup; show the chosen value while it applies.
+  const [proApplying, setProApplying] = useState<boolean | null>(null);
   const errorFor = (step: string) =>
     failure?.step === step ? (
       <div className="note warn" role="alert">
@@ -109,7 +111,7 @@ export function Connection(p: WorkspaceProps) {
             )
           : browser?.authenticated
             ? t(
-                "已登录独立浏览器会话。",
+                "已在独立浏览器中登录。",
                 "Signed in to the separate browser session.",
               )
             : t(
@@ -335,7 +337,7 @@ export function Connection(p: WorkspaceProps) {
                     "You send and confirm in the browser. The app does not inspect your account automatically.",
                   )
                 : t(
-                    "应用自动操作独立浏览器会话。",
+                    "应用自动操作独立浏览器。",
                     "The app operates the separate browser session automatically.",
                   )}
           </p>
@@ -698,7 +700,7 @@ export function Connection(p: WorkspaceProps) {
                 <div>
                   <strong>{model.name}</strong>
                   <p>
-                    {t("思考强度：", "Reasoning: ")}
+                    {t("推理强度：", "Reasoning effort: ")}
                     {model.efforts} · {t("默认：", "Default: ")}
                     {model.defaultEffort}
                   </p>
@@ -741,15 +743,21 @@ export function Connection(p: WorkspaceProps) {
           >
             <Toggle
               label={t("手动 Pro 模型", "Manual Pro model")}
-              value={snapshot.state.zeroRiskProEnabled}
+              value={proApplying ?? snapshot.state.zeroRiskProEnabled}
               disabled={busy || !snapshot.state.coreSetupComplete}
-              onChange={(enabled) =>
+              onChange={(enabled) => {
+                setProApplying(enabled);
                 void run("pro", async () => {
                   updateState(await api.setZeroRiskPro(enabled));
-                })
-              }
+                }).finally(() => setProApplying(null));
+              }}
             />
           </Row>
+          {proApplying !== null && (
+            <p className="muted" role="status">
+              {t("正在应用，运行服务将重启…", "Applying; the runtime will restart…")}
+            </p>
+          )}
           {errorFor("pro")}
         </div>
       )}

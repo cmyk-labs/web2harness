@@ -12,41 +12,68 @@ export async function runRuntimeParametersSmoke({ context, origin, out, check, e
   const budget = name => select(name).textContent();
   const compaction = name => select(`${name} 自动压缩`).textContent();
   // The fixture account is Pro: the web-safe default publishes 111.2k windows compacting at 95k.
+  const restarted = '已保存，运行服务已重启。请重启使用 Web 模型的 Codex，使新的上下文预算生效。';
+  const files = page.getByRole('switch',{name:'超长上下文用文件发送',exact:true});
   check('Web-safe budget is the default with read-only Pro values',
     await page.getByRole('radio',{name:'网页安全预算（推荐）',exact:true}).isChecked()
-    && await budget('Fast 上下文窗口') === '111.2' && await budget('非Fast上下文窗口') === '111.2'
-    && await compaction('Fast 上下文窗口') === '95' && await compaction('非Fast上下文窗口') === '95'
+    && await budget('低（即时）') === '111.2' && await budget('中 / 高 / 极高') === '111.2' && await budget('Pro') === '112.2'
+    && await compaction('低（即时）') === '95' && await compaction('中 / 高 / 极高') === '95'
     && await page.locator('.context-budget-settings input').count() === 0
     && (await page.locator('.context-budget-notes').innerText()).includes('网页安全预算'));
+  check('Context and conversation settings share one section', await files.count() === 1
+    && await page.getByRole('radiogroup',{name:'ChatGPT 对话复用',exact:true}).count() === 1
+    && await page.getByRole('radiogroup',{name:'ChatGPT 历史记录',exact:true}).count() === 1);
   await page.locator('.context-budget-settings').screenshot({path:out+'/budget-web-zh.png'});
   await page.getByRole('radio',{name:'标准预算',exact:true}).click();
-  check('Standard preview uses the native 80k and 272k windows with 90% compaction', await budget('Fast 上下文窗口') === '80'
-    && await budget('非Fast上下文窗口') === '272' && await compaction('非Fast上下文窗口') === '244.8'
+  check('Standard preview uses the native 80k and 272k windows with 90% compaction', await budget('低（即时）') === '80'
+    && await budget('中 / 高 / 极高') === '272' && await compaction('中 / 高 / 极高') === '244.8'
     && (await page.locator('.context-budget-notes').innerText()).includes('90%'));
   await page.locator('.context-budget-settings').screenshot({path:out+'/budget-zh.png'});
-  await page.evaluate(() => window.__fixture.patch({experimentalContextFiles:true}));
+  // The fixture user turned the file fallback off; triple appears only once the draft turns it on.
+  check('Triple budget waits for the file fallback', await page.getByRole('radio',{name:'三倍预算（实验性）',exact:true}).count() === 0);
+  await files.click();
   await page.getByRole('radio',{name:'三倍预算（实验性）',exact:true}).click();
-  check('Triple preview uses 240k and 816k without changing persisted choice', await budget('Fast 上下文窗口') === '240'
-    && await budget('非Fast上下文窗口') === '816' && await page.evaluate(() => !window.__fixture.state.experimentalContextTripleBudget));
+  check('Triple preview uses 240k and 816k without changing persisted choice', await budget('低（即时）') === '240'
+    && await budget('中 / 高 / 极高') === '816' && await page.evaluate(() => !window.__fixture.state.experimentalContextTripleBudget));
+  await files.click();
+  check('Turning the file fallback off returns a triple draft to web-safe', await page.getByRole('radio',{name:'网页安全预算（推荐）',exact:true}).isChecked()
+    && await page.getByRole('radio',{name:'三倍预算（实验性）',exact:true}).count() === 0);
+  await files.click();
+  await page.getByRole('radio',{name:'三倍预算（实验性）',exact:true}).click();
   await page.evaluate(() => { window.__fixture.failBudgetSave = true; });
   await save().click();await page.getByRole('alert').filter({hasText:'Fixture budget save failed'}).waitFor();
-  check('Failed budget transaction preserves the selected mode', await budget('Fast 上下文窗口') === '240');
-  await page.evaluate(() => { window.__fixture.failBudgetSave = false; });
-  await save().click();await page.getByText('已保存。请重启对应 Codex，使上下文容量和压缩阈值生效。',{exact:true}).waitFor();
-  check('Budget saves send only the mode and retain fixed windows', await page.evaluate(() => {
-    const call=window.__fixture.calls.filter(c=>c[0]==='setContextBudget').at(-1);
-    return call.length===2 && call[1]==='triple' && window.__fixture.state.contextWindows.fast===80000 && window.__fixture.state.contextWindows.standard===272000;
+  check('Failed budget transaction preserves the selected mode', await budget('低（即时）') === '240');
+  await page.evaluate(() => { window.__fixture.failBudgetSave = false; window.__fixture.holdQueueSave = true; });
+  await save().click();
+  check('Saving context settings says the runtime restarts', await page.getByRole('button',{name:'正在应用并重启运行服务…',exact:true}).isVisible());
+  await page.evaluate(() => { window.__fixture.holdQueueSave = false; window.__fixture.releaseQueueSave(); });
+  await page.getByText(restarted,{exact:true}).waitFor();
+  check('One save sends only changed context settings and retains fixed windows', await page.evaluate(() => {
+    const calls=window.__fixture.calls.filter(c=>c[0]==='saveRuntimeSettings'), call=calls.at(-1);
+    return JSON.stringify(call[1])===JSON.stringify({contextBudget:'triple',experimentalContextFiles:true})
+      && window.__fixture.state.contextWindows.fast===80000 && window.__fixture.state.contextWindows.standard===272000
+      && window.__fixture.calls.filter(c=>c[0]==='setContextBudget'||c[0]==='setContextFiles').length===0;
   }));
   await page.getByRole('radio',{name:'网页安全预算（推荐）',exact:true}).click();
-  check('Web-safe selection restores the 111.2k preview', await budget('非Fast上下文窗口') === '111.2');
-  await save().click();await page.getByText('已保存。请重启对应 Codex，使上下文容量和压缩阈值生效。',{exact:true}).waitFor();
+  check('Web-safe selection restores the 111.2k preview', await budget('中 / 高 / 极高') === '111.2');
+  await page.getByRole('radio',{name:'每轮新建',exact:true}).click();
+  await page.getByRole('radio',{name:'保存到历史',exact:true}).click();
+  await save().click();await page.getByText(restarted,{exact:true}).waitFor();
+  check('Budget, conversation reuse and history apply in one transaction', await page.evaluate(() => {
+    const call=window.__fixture.calls.filter(c=>c[0]==='saveRuntimeSettings').at(-1), s=window.__fixture.state;
+    return JSON.stringify(call[1])===JSON.stringify({contextBudget:'web',experimentalFreshConversationPerTurn:true,useSavedChats:true})
+      && s.contextBudget==='web' && s.experimentalFreshConversationPerTurn && s.useSavedChats;
+  }));
+  await page.getByRole('radio',{name:'继续已有对话',exact:true}).click();
+  await page.getByRole('radio',{name:'临时聊天',exact:true}).click();
+  await save().click();await page.getByText('已保存，运行服务已重启并生效。',{exact:true}).waitFor();
   check('Current execution defaults remain visible', await select('标签页保留数量').inputValue() === '5'
     && await select('空闲标签保留时间').inputValue() === '30' && await select('网页无进展超时').inputValue() === '5'
-    && await select('附件上传与处理等待时间').inputValue() === '2');
-  check('Manual-only settings are absent in automatic mode', await select('普通请求提交等待').count() === 0);
+    && await select('附件处理超时').inputValue() === '2');
+  check('Manual-only settings are absent in automatic mode', await select('普通请求提交超时').count() === 0);
   check('Advanced retry choices start collapsed', !await page.locator('.runtime-advanced').evaluate(el => el.open));
   await select('标签页保留数量').selectOption('12');
-  await select('附件上传与处理等待时间').selectOption('10');
+  await select('附件处理超时').selectOption('10');
   await page.locator('.runtime-advanced summary').click();
   await select('失败重试次数').selectOption('0');
   check('Editing leaves persisted values alone', await page.evaluate(() => window.__fixture.state.runtimeParameters.retainedTabTarget === 5));
@@ -98,10 +125,16 @@ export async function runRuntimeParametersSmoke({ context, origin, out, check, e
   await save().click(); await page.getByText('已保存并生效', { exact: true }).waitFor();
   await page.screenshot({ path: out + '/parameters-zh.png', fullPage: true });
   await page.evaluate(() => window.__fixture.patch({ browserInteractionMode: 'manual' }));
-  await select('普通请求提交等待').waitFor();
-  check('Manual submission defaults and supported controls are scoped', await select('普通请求提交等待').inputValue() === '60'
-    && await select('压缩请求提交等待').inputValue() === '120' && await select('附件上传与处理等待时间').count() === 0);
-  await select('普通请求提交等待').selectOption('300'); await select('压缩请求提交等待').selectOption('600');
+  await select('普通请求提交超时').waitFor();
+  check('Manual submission defaults and supported controls are scoped', await select('普通请求提交超时').inputValue() === '60'
+    && await select('压缩请求提交超时').inputValue() === '120' && await select('附件处理超时').count() === 0);
+  check('Manual interaction explains its fixed budget and keeps only chat history editable',
+    (await page.locator('.context-budget-settings').innerText()).includes('手动交互（Zero Risk）使用固定的手动档位预算')
+    && await page.locator('.context-budget-table').count() === 0
+    && await page.getByRole('switch',{name:'超长上下文用文件发送',exact:true}).isDisabled()
+    && await page.getByRole('radio',{name:'每轮新建',exact:true}).isDisabled()
+    && await page.getByRole('radio',{name:'保存到历史',exact:true}).isEnabled());
+  await select('普通请求提交超时').selectOption('300'); await select('压缩请求提交超时').selectOption('600');
   await save().click(); await page.getByText('已保存并生效', { exact: true }).waitFor();
   check('Manual timeout values save together', await page.evaluate(() => window.__fixture.state.runtimeParameters.manualSubmitSeconds === 300 && window.__fixture.state.runtimeParameters.manualCompactionSubmitSeconds === 600));
   await page.screenshot({ path: out + '/parameters-manual-zh.png', fullPage: true });

@@ -221,7 +221,7 @@ The shared queue cools down only the affected tunnel and connector scope. An exp
 
 ### Tools disappear on a follow-up message
 
-**Check and action:** inspect the actual connector in the existing ChatGPT tab; a model statement that tools are unavailable is insufficient. ChatGPT may omit the connector on a later message. After the active turn finishes, select **Preferences → Conversation reuse → New each turn** in automatic interaction and retry. This keeps the Codex task but uses fresh browser chats and resends more context.
+**Check and action:** inspect the actual connector in the existing ChatGPT tab; a model statement that tools are unavailable is insufficient. ChatGPT may omit the connector on a later message. After the active turn finishes, select **Runtime parameters → Context and conversations → ChatGPT conversation reuse → New each turn** in automatic interaction, save, and retry. This keeps the Codex task but uses fresh browser chats and resends more context.
 
 If needed, recreate **Codex Native2** with the correct tunnel and permissions, then verify binding. Do not close an active browser tab as a recovery shortcut.
 

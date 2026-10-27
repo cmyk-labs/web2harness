@@ -41,7 +41,7 @@ const workspaceSource = [
   "features/workspace/useConnectionSetup.ts", "features/workspace/Report.tsx",
   "features/workspace/pages/Overview.tsx", "features/workspace/pages/Connection.tsx",
   "features/workspace/pages/Preferences.tsx", "features/workspace/pages/Diagnostics.tsx", "features/workspace/pages/Logs.tsx",
-  "features/workspace/pages/RuntimeControls.tsx",
+  "features/workspace/pages/RuntimeControls.tsx", "features/workspace/pages/RuntimeParameters.tsx",
 ].map(readRenderer).join("\n");
 const stylesSource = fs.readFileSync(path.join(launcherRoot, "src", "styles.css"), "utf8");
 const electronMain = fs.readFileSync(path.join(launcherRoot, "electron", "main.cjs"), "utf8");
@@ -228,7 +228,7 @@ test("DEV launcher exposes its profile and recognizes its MCP Bridge runtime", (
   assert.match(appSource, /snapshot\.profile\s*===\s*["']development["']/);
   assert.match(appSource, /data-profile=\{snapshot\.profile\}/);
   assert.match(workspaceSource, /manualContextFilesUnavailable[\s\S]*?copy\.contextFilesBody/);
-  assert.match(workspaceSource, /api\.setContextFiles\(value\)/);
+  assert.match(workspaceSource, /api\.saveRuntimeSettings\(preferences, scheduling/);
   assert.match(electronMain, /\["launcher:context-files", "setContextFiles"\]/);
   assert.match(electronMain, /runtimeHost\[method\]\(enabled === true\)/);
   assert.doesNotMatch(electronMain, /IS_DEV_PROFILE && key === "experimentalContextFiles"/);
@@ -248,10 +248,17 @@ test("macOS passkey sign-in is additive to the unchanged embedded login action",
   assert.match(browserHostSource, /await this\.waitForAuthenticated\(120_000\)[\s\S]*?runSessionInspection\(false\)/);
 });
 
-test("Context file transport is opt-in under experiments, without a startup modal", () => {
+test("Context and conversation settings save from Runtime parameters in one transaction, without a startup modal", () => {
   assert.doesNotMatch(appSource, /BiggerContextRecommendation/);
-  assert.match(workspaceSource, /<details>\s*<summary>[\s\S]*?Experimental features/);
-  assert.match(workspaceSource, /api\.setContextFiles\(value\)/);
+  const preferences = readRenderer("features/workspace/pages/Preferences.tsx");
+  const parameters = readRenderer("features/workspace/pages/RuntimeParameters.tsx");
+  for (const call of ["setContextFiles", "setContextBudget", "setFreshConversationPerTurn", "setUseSavedChats"]) {
+    assert.doesNotMatch(preferences + parameters, new RegExp(`api\\.${call}\\(`));
+  }
+  assert.match(parameters, /runtimeChanged\s*\?\s*await api\.saveRuntimeSettings\(preferences, scheduling/);
+  assert.match(preloadSource, /saveRuntimeSettings:[\s\S]*?launcher:runtime-settings/);
+  assert.match(electronMain, /handle\("launcher:runtime-settings", \(_event, \.\.\.args\) => pendingSettings\.settings\(\.\.\.args\)\)/);
+  assert.match(preferences, /<details>\s*<summary>[\s\S]*?Experimental features/);
 });
 
 test("Zero Risk setup commits state after the runtime transaction and preserves manual inspection boundaries", () => {
@@ -533,24 +540,27 @@ test("fresh-conversation snapshot uses runtime configuration and mode switching 
   assert.equal((await snapshot()).state.experimentalFreshConversationPerTurn, false);
 });
 
-test("conversation reuse persists the inverse setting and stays disabled in manual mode", async () => {
+test("Preferences points to the moved context and conversation settings without saving them", async () => {
   const ts = require("typescript"), vm = require("node:vm");
   const preferences = ts.createSourceFile("Preferences.tsx", readRenderer("features/workspace/pages/Preferences.tsx"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const source = preferences.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "Preferences").getText(preferences).replace(/^export\s+/, "");
   const code = ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,jsx:ts.JsxEmit.React,jsxFactory:"element",jsxFragmentFactory:"Fragment"}}).outputText;
   const visit = tree => Array.isArray(tree) ? tree.flatMap(visit) : tree && typeof tree === "object" ? [tree,...visit(tree.children ?? [])] : [];
-  for (const language of ["en","zh-CN"]) for (const manual of [false,true]) for (const configured of [false,true]) for (const licensed of [false,true]) {
-    let invoked, saved;
-    const sandbox = {element:(type,props,...children)=>({type,props:props??{},children}),Fragment:'Fragment',useState:value=>[value,()=>{}],useFeedback:()=>[null,()=>{},()=>{}],translate:language=>(zh,en)=>language==='en'?en:zh,copyFor:()=>({}),workspaceBusy:()=>false};
-    sandbox.useLicense = () => ({ active: licensed });
+  for (const language of ["en","zh-CN"]) for (const manual of [false,true]) {
+    let navigated;
+    const sandbox = {element:(type,props,...children)=>({type,props:props??{},children}),Fragment:'Fragment',useState:value=>[value,()=>{}],useFeedback:()=>[null,()=>{},()=>{}],translate:language=>(zh,en)=>language==='en'?en:zh,copyFor:()=>({skillAttachments:"Skills"}),workspaceBusy:()=>false};
+    sandbox.useLicense = () => ({ active: true });
     sandbox.settingsForEditing = require("../../shared/pending-settings.cjs").settingsForEditing;
     sandbox.PendingSettings = "PendingSettings";
-    for(const name of ['PageIntro','Section','Row','Segment','Toggle','Button'])sandbox[name]=name;
+    for(const name of ['PageIntro','Section','Row','Toggle','Button'])sandbox[name]=name;
     vm.runInNewContext(code+'\nrender=Preferences;',sandbox);
-    const tree=sandbox.render({api:{setFreshConversationPerTurn:async value=>{invoked=value;return {experimentalFreshConversationPerTurn:value}}},snapshot:{startup:{status:"ready"},state:{language,browserInteractionMode:manual?'manual':'automatic',coreSetupComplete:configured,experimentalFreshConversationPerTurn:false},urls:{},update:{}},updateState:state=>saved=state,setError:error=>{if(error)throw Error(error)},refresh:async()=>{}});
-    const control=visit(tree).find(node=>node.type==='Segment' && node.props.label===(language==='en'?'Conversation reuse':'会话复用'));
-    assert.ok(control);assert.equal(control.props.value,true);assert.equal(control.props.disabled,manual);
-    if(!control.props.disabled){control.props.onChange(false);await new Promise(resolve=>setImmediate(resolve));assert.equal(invoked,true);assert.equal(saved.experimentalFreshConversationPerTurn,true);}
+    const tree=sandbox.render({api:{},navigate:page=>navigated=page,snapshot:{startup:{status:"ready"},state:{language,browserInteractionMode:manual?'manual':'automatic',coreSetupComplete:true},urls:{},update:{}},updateState:()=>{},setError:()=>{},refresh:async()=>{}});
+    const nodes=visit(tree);
+    assert.equal(nodes.some(node=>node.type==='Segment'),false);
+    const pointer=nodes.find(node=>node.type==='Button' && node.children.includes(language==='en'?'Open Runtime parameters':'前往运行参数'));
+    assert.ok(pointer);pointer.props.onClick();assert.equal(navigated,'runtime-parameters');
+    const skills=nodes.find(node=>node.type==='Toggle' && node.props.label==='Skills');
+    assert.ok(skills);assert.equal(skills.props.disabled,manual);
   }
 });
 

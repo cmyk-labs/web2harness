@@ -26,11 +26,10 @@ export async function runPendingSettingsSmoke({ context, origin, out, check, err
       const s = window.__fixture.state;
       return !s.keepRunningOnClose && !s.showBrowserDuringTurns && s.autoStart;
     }));
-    await page.getByRole('radio', { name: t('每轮新建', 'New each turn'), exact: true }).click();
-    await page.getByRole('radio', { name: t('保存到历史', 'Save to history'), exact: true }).click();
+    check(prefix + 'context and conversation settings point to Runtime parameters',
+      await page.getByRole('button', { name: t('前往运行参数', 'Open Runtime parameters'), exact: true }).isVisible()
+      && await page.getByRole('radiogroup', { name: t('ChatGPT 对话复用', 'ChatGPT conversation reuse'), exact: true }).count() === 0);
     const apply = page.getByRole('button', { name: t('应用已保存设置', 'Apply saved settings'), exact: true });
-    check(prefix + 'business configuration saved while application remains blocked', await apply.isDisabled()
-      && await page.evaluate(() => window.__fixture.state.pendingSettings.useSavedChats === true && !window.__fixture.state.useSavedChats));
     await page.evaluate(() => window.__fixture.patch({ experimentalContextFiles: true }));
     await page.screenshot({ path: `${out}/preferences-${language}-${license}.png`, fullPage: true });
     await nav('运行参数', 'Runtime parameters');
@@ -38,14 +37,17 @@ export async function runPendingSettingsSmoke({ context, origin, out, check, err
     await page.getByLabel(t('Web 同时执行数', 'Concurrent Web turns'), { exact: true }).selectOption('2');
     await page.getByLabel(t('空闲标签保留时间', 'Idle tab retention'), { exact: true }).selectOption('120');
     await page.getByRole('radio', { name: t('三倍预算（实验性）', 'Triple budget (experimental)'), exact: true }).click();
+    await page.getByRole('radio', { name: t('每轮新建', 'New each turn'), exact: true }).click();
+    await page.getByRole('radio', { name: t('保存到历史', 'Save to history'), exact: true }).click();
     const save = page.getByRole('button', { name: t('保存设置', 'Save settings'), exact: true });
     await save.click();
     await page.waitForFunction(() => window.__fixture.state.pendingSettings.runtimeParameters?.idleTabMinutes === 120);
     check(prefix + 'runtime save preserves active configuration', await page.evaluate(() => {
       const s = window.__fixture.state;
       return s.requestScheduling.maxConcurrent === 4 && s.runtimeParameters.idleTabMinutes === 30
-        && s.pendingSettings.requestScheduling.maxConcurrent === 2 && s.pendingSettings.experimentalContextTripleBudget;
-    }));
+        && s.pendingSettings.requestScheduling.maxConcurrent === 2 && s.pendingSettings.contextBudget === 'triple'
+        && s.pendingSettings.useSavedChats === true && s.pendingSettings.experimentalFreshConversationPerTurn === true && !s.useSavedChats;
+    }) && await apply.isDisabled());
     await page.getByRole('button', { name: t('恢复默认值', 'Restore defaults'), exact: true }).click();
     await save.click();
     await page.waitForFunction(() => window.__fixture.state.pendingSettings.runtimeParameters?.idleTabMinutes === 30);
@@ -64,7 +66,7 @@ export async function runPendingSettingsSmoke({ context, origin, out, check, err
     await nav('运行参数', 'Runtime parameters');
     await apply.click();
     await page.waitForFunction(() => Object.keys(window.__fixture.state.pendingSettings).length === 0);
-    check(prefix + 'explicit application clears pending values', await page.evaluate(() => window.__fixture.state.useSavedChats));
+    check(prefix + 'explicit application clears pending values', await page.evaluate(() => window.__fixture.state.requestScheduling.maxConcurrent === 3));
     await page.close();
   }
 }

@@ -6,10 +6,12 @@ export interface PendingSettings {
   experimentalSkillAttachments?: boolean;
   experimentalFreshConversationPerTurn?: boolean;
   useSavedChats?: boolean;
+  contextBudget?: import("./context-budget-values").ContextBudget;
   requestScheduling?: RequestSchedulingSettings;
   runtimeParameters?: RuntimeParameters;
   runtimeParameterSources?: RuntimeParameterSources;
 }
 export const PREFERENCE_KEYS: readonly (keyof PendingSettings)[];
+export const RUNTIME_PREFERENCE_KEYS: readonly (keyof PendingSettings)[];
 export function validatePendingSettings(value: unknown): PendingSettings;
 export function settingsForEditing<T extends { pendingSettings?: PendingSettings }>(state: T): T;

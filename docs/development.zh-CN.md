@@ -370,7 +370,7 @@ bun run src/cli.ts dev list
 | `/reset yes` | 重置命名模拟会话。 |
 | `/help`、`/exit` | 显示命令或退出。 |
 
-在 DEV 偏好设置中配置 Context as File、Skills as files、复用/历史偏好和交互模式，其行为与常规运行相同。上下文文件兜底默认开启，预算默认网页安全预算，Triple 必须明确选择；迁移默认值时仅保留标记为用户选择的偏好。放得进一条浏览器消息的上下文直接发送，更大的分最多六条消息发送；只有无法分段的上下文才在开启兜底时使用 TXT 附件（UTF-8 小于 32 KiB 的从不作为附件）。所有附件必须完成处理后才发送，文件内容仍计入原有 token 预算。此功能需要 Automatic，且不支持 Luna。完整约定见[配置参考](reference.zh-CN.md)。
+在 DEV 的运行参数中配置上下文文件兜底、对话复用和历史记录，在偏好设置中配置技能作为文件，在连接与模型中配置交互模式，其行为与常规运行相同。上下文文件兜底默认开启，预算默认网页安全预算，Triple 必须明确选择；迁移默认值时仅保留标记为用户选择的偏好。放得进一条浏览器消息的上下文直接发送，更大的分最多六条消息发送；只有无法分段的上下文才在开启兜底时使用 TXT 附件（UTF-8 小于 32 KiB 的从不作为附件）。所有附件必须完成处理后才发送，文件内容仍计入原有 token 预算。此功能需要 Automatic，且不支持 Luna。完整约定见[配置参考](reference.zh-CN.md)。
 
 DEV setup支持 `--context-files` / `--no-context-files` 及 `--web-context-budget` / `--standard-context-budget` / `--context-triple-budget`。默认网页安全预算按账户确定（Pro窗口111193、95000时压缩，见[参考](reference.zh-CN.md#web-safe-context-budgets)）；标准窗口/可用/压缩为272000/258400/244800，三倍各乘三。只修改隔离配置，更改后重启对应DEV Codex。
 

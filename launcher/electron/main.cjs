@@ -605,6 +605,23 @@ function registerIpc({ logger, stateStore }) {
     },
     publish: state => send("launcher:state-changed", state),
     applyPreference: (key, value) => preferenceOperations.get(key)(null, value),
+    applyPreferences: async patch => {
+      const queue = requestQueue?.snapshot();
+      if (browserHost.activeTraceId || browserHost.currentOperation() || runtimeHost.currentOperation()
+        || queue?.active || queue?.waiting) {
+        throw new Error("Save context and conversation settings when tasks are idle / 请等待执行与排队任务结束后保存上下文与对话设置");
+      }
+      const apply = () => runtimeHost.setRuntimePreferences(patch);
+      const result = requestQueue ? await requestQueue.whileIdle(apply) : await apply();
+      const state = stateStore.update({ contextWindows: result.contextWindows, contextWindowSources: result.contextWindowSources,
+        contextPreferenceSources: result.contextPreferenceSources, experimentalContextFiles: result.experimentalContextFiles,
+        experimentalContextTripleBudget: result.experimentalContextTripleBudget, contextBudget: result.contextBudget,
+        ...(result.budgetChanged ? { codexCatalogVerified: false, codexRestartRequired: true } : {}) });
+      send("launcher:state-changed", state);
+      if (result.budgetChanged) startCatalogVerificationMonitor({ logger, stateStore });
+      // Retire completed chats whose reuse or history policy changed, as the single settings do.
+      return syncFreshConversationPreference(stateStore, runtimeHost.runtimeConfigSnapshot().config);
+    },
     applyQueue: saveQueueSettings,
   });
   const preference = (channel, key, operation) => {
@@ -612,6 +629,7 @@ function registerIpc({ logger, stateStore }) {
     handle(channel, (_event, value) => pendingSettings.preference(key, value));
   };
   handle("launcher:queue-settings", (_event, ...args) => pendingSettings.queue(...args));
+  handle("launcher:runtime-settings", (_event, ...args) => pendingSettings.settings(...args));
   handle("launcher:apply-pending-settings", () => pendingSettings.apply());
   handle("launcher:queue-control", async (_event, action, id, recoveryToken) => {
     // Stopping remains available after license expiry. Resume requires a fresh check.
@@ -982,8 +1000,8 @@ function registerIpc({ logger, stateStore }) {
   handle("launcher:context-windows", () => {
     throw new Error("Context windows are fixed; select standard or triple budget / 上下文窗口为固定值，只能选择标准或三倍预算");
   });
+  // Preference operations run only through pending settings, which verify the license first.
   preference("launcher:context-budget", "contextBudget", async (_event, budget) => {
-    await licenseController.assertActive();
     const queue = requestQueue?.snapshot();
     if (browserHost.activeTraceId || browserHost.currentOperation() || runtimeHost.currentOperation()
       || queue?.active || queue?.waiting) {

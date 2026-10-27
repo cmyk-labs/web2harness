@@ -5,9 +5,10 @@ const { validateRuntimeParameters, runtimeParameterSourcesForSave } = require(".
 // Persistence is authoritative; a failed apply must not masquerade as a failed save.
 function createQueueSettingsSaver({ stateStore, getQueue, publish, assertActive, applyRuntimeParameters }) {
   let tail = Promise.resolve();
-  return (value, expectedRevision, parameters, parameterEdits) => {
+  return (value, expectedRevision, parameters, parameterEdits, { licenseVerified = false } = {}) => {
     const operation = tail.then(async () => {
-      await assertActive();
+      // Pending settings verify the license immediately before applying; skip a second verifier launch.
+      if (!licenseVerified) await assertActive();
       const settings = validateRequestScheduling(value);
       const runtimeParameters = parameters === undefined ? undefined : validateRuntimeParameters(parameters);
       if (parameterEdits !== undefined && !runtimeParameters) throw new Error("Runtime parameter edits require values / 运行参数修改需要提供数值");

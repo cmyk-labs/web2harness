@@ -197,7 +197,7 @@ Before publication, the maintainer reviews the applicable [capability cases CAP-
 Verify the [DEV tunnel and connector binding](development.md#mcp-bridge-isolation) before any MCP Bridge test. Native Tools evidence does not establish MCP Bridge acceptance.
 
 - Configure the verified independent connector, run **Verify runtime**, and complete an actual local-tool turn. Repeat with Pro when available.
-- Clean setup must offer both interaction modes and default to With Automation. In Zero Risk, restart Codex and verify exactly one generic Web model, a retained conversation receiving only the next prompt, and compaction completing through MCP before a fresh manual conversation receives the compacted continuation.
+- Clean setup must offer both interaction modes and default to Automatic interaction. In Zero Risk, restart Codex and verify exactly one generic Web model, a retained conversation receiving only the next prompt, and compaction completing through MCP before a fresh manual conversation receives the compacted continuation.
 - Inspect the copied manual prompt: it may contain the current `request_id`, but no surface nonce, capability token, or prompt-level lifecycle commands. Returning to Automatic must restore the account-visible catalog.
 - Close an active launcher tab to cancel, then separately cancel with the launcher action. Neither cancelled turn may recreate a tab or keep the runtime busy.
 - Quit during an active turn using the explicit cancellation path, reopen, and verify the saved browser session and Codex route remain valid.

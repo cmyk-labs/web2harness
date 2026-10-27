@@ -6,6 +6,10 @@ const PREFERENCE_KEYS = Object.freeze([
   "experimentalContextFiles", "experimentalContextTripleBudget", "experimentalSkillAttachments",
   "experimentalFreshConversationPerTurn", "useSavedChats",
 ]);
+// Context and conversation settings saved with the runtime parameters and applied by one setup run.
+const RUNTIME_PREFERENCE_KEYS = Object.freeze([
+  "experimentalContextFiles", "contextBudget", "experimentalFreshConversationPerTurn", "useSavedChats",
+]);
 function validatePendingSettings(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid saved settings");
   const allowed = [...PREFERENCE_KEYS, "contextBudget", "requestScheduling", "runtimeParameters", "runtimeParameterSources"];
@@ -29,4 +33,4 @@ function validatePendingSettings(value) {
 }
 // Only settings pages overlay the pending values. Runtime readers keep using applied state.
 function settingsForEditing(state) { return { ...state, ...state.pendingSettings }; }
-module.exports = { PREFERENCE_KEYS, validatePendingSettings, settingsForEditing };
+module.exports = { PREFERENCE_KEYS, RUNTIME_PREFERENCE_KEYS, validatePendingSettings, settingsForEditing };

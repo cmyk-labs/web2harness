@@ -86,7 +86,7 @@ export function Overview(p: WorkspaceProps) {
                   : "neutral",
             description: manual
               ? t("账号状态由你确认", "You confirm the account status")
-              : t("独立浏览器会话", "Separate browser session"),
+              : t("独立浏览器的登录状态", "Sign-in in the separate browser"),
           },
           {
             icon: "connection",

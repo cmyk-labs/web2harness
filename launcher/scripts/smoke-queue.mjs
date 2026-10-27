@@ -54,7 +54,7 @@ export async function runQueueSmoke({context,origin,out,check,errors}) {
     const page=await context.newPage();page.on('pageerror',e=>errors.push(e.message));
     await page.goto(origin);await page.getByRole('region',{name:'概览',exact:true}).waitFor();
     await page.locator('#workspace-sidebar').getByRole('button',{name:'运行控制',exact:true}).click();
-    const panel=page.locator('.request-queue'), state=panel.getByLabel('状态',{exact:true}), session=panel.getByLabel('会话',{exact:true});
+    const panel=page.locator('.request-queue'), state=panel.getByLabel('状态',{exact:true}), session=panel.getByLabel('Codex 会话',{exact:true});
     const search=panel.getByLabel('搜索',{exact:true});
     await panel.getByText('暂无任务',{exact:true}).waitFor();
     check('Empty active queue excludes retained history sessions',await session.isDisabled()&&await session.locator('option').count()===1);
@@ -163,7 +163,7 @@ export async function runQueueSmoke({context,origin,out,check,errors}) {
     await panel.locator('td').filter({hasText:/^gpt-5\.6-pro/}).first().waitFor();
     check('Pro label and effort render together',await panel.locator('tbody').innerText().then(text=>text.includes('gpt-5.6-pro')&&text.includes('max')));
     await panel.screenshot({path:join(out,'queue-filtered-zh.png')});
-    await page.locator('.language-toggle').click();await panel.getByLabel('Session',{exact:true}).waitFor();
+    await page.locator('.language-toggle').click();await panel.getByLabel('Codex session',{exact:true}).waitFor();
     await panel.screenshot({path:join(out,'queue-filtered-en.png')});
     failQueries=true;
     await panel.getByText('Unable to read tasks. Refresh to retry.',{exact:true}).waitFor();
@@ -178,11 +178,11 @@ export async function runQueueSmoke({context,origin,out,check,errors}) {
     }
     await page.emulateMedia({reducedMotion:'reduce'});
     if(await page.locator('.app-shell:not(.is-sidebar-open)').count())await page.locator('.app-titlebar .icon-button').first().click();
-    await page.locator('.language-toggle').click();await panel.getByLabel('会话',{exact:true}).waitFor();
+    await page.locator('.language-toggle').click();await panel.getByLabel('Codex 会话',{exact:true}).waitFor();
     await page.waitForTimeout(350);
     check('Scaled queue keeps the manually opened sidebar',await page.locator('#workspace-sidebar').getAttribute('inert')===null);
     await panel.screenshot({path:join(out,'queue-zh-390.png')});
-    check('Chinese narrow queue remains usable with reduced motion',await panel.getByLabel('会话',{exact:true}).isEnabled());
+    check('Chinese narrow queue remains usable with reduced motion',await panel.getByLabel('Codex 会话',{exact:true}).isEnabled());
     await page.close();
   } finally { await queue.close(); }
 }

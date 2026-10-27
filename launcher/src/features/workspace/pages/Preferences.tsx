@@ -1,8 +1,9 @@
 import { useLicense } from "../../licensing/LicenseContext";
 import { useState } from "react";
+import { Button } from "../../../components/Buttons";
 import { copyFor } from "../../../i18n";
 import type { LauncherState } from "../../../types";
-import { PageIntro, Row, Section, Segment, Toggle } from "../controls";
+import { PageIntro, Row, Section, Toggle } from "../controls";
 import { Feedback } from "../Feedback";
 import { translate } from "../labels";
 import { workspaceBusy } from "../status";
@@ -11,23 +12,26 @@ import { useFeedback } from "../useFeedback";
 import { settingsForEditing } from "../settings";
 import { PendingSettings } from "../PendingSettings";
 
+type PreferenceKey = "keepRunningOnClose" | "showBrowserDuringTurns" | "autoStart" | "experimentalSkillAttachments";
+
 export function Preferences(p: WorkspaceProps) {
-  const { api, snapshot, updateState, setError, refresh, browser, operation } =
+  const { api, snapshot, updateState, setError, refresh, browser, operation, navigate } =
     p;
   const { active: licensed } = useLicense();
   const settings = settingsForEditing(snapshot.state);
   const t = translate(snapshot.state.language ?? "en"),
     copy = copyFor(snapshot.state.language ?? "en");
-  const [working, setWorking] = useState(false),
+  // Only the control being saved is locked; the others stay usable.
+  const [working, setWorking] = useState<PreferenceKey | null>(null),
+    // A setting that restarts the runtime shows its new value while it is applied.
+    [applying, setApplying] = useState<boolean | null>(null),
     [message, setMessage, dismissMessage] = useFeedback();
-  const busy =
-      working,
-    manual = snapshot.state.browserInteractionMode === "manual",
+  const manual = snapshot.state.browserInteractionMode === "manual",
     runtimeBusy = licensed && snapshot.startup.status === "ready" && snapshot.state.coreSetupComplete === true
       && !Object.keys(snapshot.state.pendingSettings ?? {}).length && workspaceBusy(browser, operation);
-  const run = async (action: () => Promise<LauncherState | void>, runtime = false) => {
-    if (busy) return;
-    setWorking(true);
+  const run = async (key: PreferenceKey, action: () => Promise<LauncherState | void>, runtime = false) => {
+    if (working === key) return;
+    setWorking(key);
     setError(null);
     setMessage("");
     try {
@@ -39,7 +43,7 @@ export function Preferences(p: WorkspaceProps) {
     } catch (error) {
       setError(String(error));
     } finally {
-      setWorking(false);
+      setWorking(null);
     }
   };
   const toggle = (
@@ -49,8 +53,8 @@ export function Preferences(p: WorkspaceProps) {
     <Toggle
       label={label}
       value={snapshot.state[key]}
-      disabled={busy || (key === "showBrowserDuringTurns" && manual)}
-      onChange={(value) => void run(() => api.setPreference(key, value))}
+      disabled={working === key || (key === "showBrowserDuringTurns" && manual)}
+      onChange={(value) => void run(key, () => api.setPreference(key, value))}
     />
   );
   return (
@@ -58,55 +62,17 @@ export function Preferences(p: WorkspaceProps) {
       <PageIntro
         title={t("偏好设置", "Preferences")}
         subtitle={t(
-          "让聊天和窗口，按你习惯的方式工作。",
-          "Make conversations and the window work your way.",
+          "让窗口和启动方式，按你习惯的方式工作。",
+          "Make the window and startup work your way.",
         )}
       />
-      <PendingSettings p={p} disabled={working} />
-      <Section title={t("聊天行为", "Conversation behavior")} />
-      <div className="panel">
-        <Row
-          title={t("会话复用", "Conversation reuse")}
-          description={
-            manual
-              ? copy.manualFreshConversationUnavailable
-              : t(
-                  "继续已有聊天可减少重复发送上下文；每轮新建可能更慢。",
-                  "Reusing a conversation reduces repeated context. Starting a new one each turn may be slower.",
-                )
-          }
-        >
-          <Segment
-            label={t("会话复用", "Conversation reuse")}
-            value={!settings.experimentalFreshConversationPerTurn}
-            disabled={busy || manual || runtimeBusy}
-            options={[
-              { value: true, label: t("继续已有聊天", "Reuse conversation") },
-              { value: false, label: t("每轮新建", "New each turn") },
-            ]}
-            onChange={(value) =>
-              void run(() => api.setFreshConversationPerTurn(!value), true)
-            }
-          />
-        </Row>
-        <Row
-          title={t("聊天记录", "Chat history")}
-          description={t(
-            "临时聊天不保留在历史中；保存到历史可能应用 ChatGPT 的记忆和自定义指令。",
-            "Temporary chats stay out of history. Saved chats may use ChatGPT memory and custom instructions.",
-          )}
-        >
-          <Segment
-            label={t("聊天记录", "Chat history")}
-            value={settings.useSavedChats}
-            disabled={busy || runtimeBusy}
-            options={[
-              { value: false, label: t("临时聊天", "Temporary") },
-              { value: true, label: t("保存到历史", "Save to history") },
-            ]}
-            onChange={(value) => void run(() => api.setUseSavedChats(value), true)}
-          />
-        </Row>
+      <PendingSettings p={p} disabled={working !== null} />
+      <div className="note preferences-moved" role="note">
+        <p>{t(
+          "上下文预算、超长上下文用文件发送、ChatGPT 对话复用和历史记录，已移到“运行参数 → 上下文与对话”。",
+          "Context budget, Send oversized context as a file, ChatGPT conversation reuse and history are now in Runtime parameters → Context and conversations.",
+        )}</p>
+        <Button onClick={() => navigate("runtime-parameters")}>{t("前往运行参数", "Open Runtime parameters")}</Button>
       </div>
       <Section title={t("窗口与启动", "Window & startup")} />
       <div className="panel">
@@ -129,8 +95,8 @@ export function Preferences(p: WorkspaceProps) {
         <Row
           title={t("自动任务开始时显示内置浏览器", "Show the built-in browser when an automatic task starts")}
           description={t(
-            "自动任务开始时显示内置 ChatGPT 页面；关闭只取消自动显示，任务仍会执行。手动模式始终显示。",
-            "Show the built-in ChatGPT page for automatic tasks. Turning this off only stops automatic display. Manual tasks always show it.",
+            "自动任务开始时显示内置 ChatGPT 页面；关闭只取消自动显示，任务仍会执行。手动交互始终显示。",
+            "Show the built-in ChatGPT page for automatic tasks. Turning this off only stops automatic display. Manual interaction always shows it.",
           )}
         >
           {toggle(
@@ -155,9 +121,9 @@ export function Preferences(p: WorkspaceProps) {
           <Toggle
             label={t("开机启动（登录后）", "Start automatically at sign-in")}
             value={snapshot.state.autoStart}
-            disabled={busy || snapshot.profile === "development"}
+            disabled={working === "autoStart" || snapshot.profile === "development"}
             onChange={(value) =>
-              void run(async () => {
+              void run("autoStart", async () => {
                 const result = await api.setAutostart(value);
                 if (!result.supported)
                   throw new Error(
@@ -177,20 +143,6 @@ export function Preferences(p: WorkspaceProps) {
           {t("实验功能", "Experimental features")} · {t("按需调整", "Optional settings")}
         </summary>
         <Row
-          title={copy.contextFiles}
-          description={
-            manual ? copy.manualContextFilesUnavailable : copy.contextFilesBody
-          }
-        >
-          <Toggle
-            label={copy.contextFiles}
-            value={settings.experimentalContextFiles}
-            disabled={busy || manual || runtimeBusy}
-            onChange={(value) => void run(() => api.setContextFiles(value), true)}
-          />
-        </Row>
-        <p className="muted">{t("上下文窗口和标准／三倍预算请在“运行参数”中设置。", "Configure context windows and standard/triple budgets in Runtime parameters.")}</p>
-        <Row
           title={copy.skillAttachments}
           description={
             manual
@@ -200,11 +152,20 @@ export function Preferences(p: WorkspaceProps) {
         >
           <Toggle
             label={copy.skillAttachments}
-            value={settings.experimentalSkillAttachments}
-            disabled={busy || manual || runtimeBusy}
-            onChange={(value) => void run(() => api.setSkillAttachments(value), true)}
+            value={applying ?? settings.experimentalSkillAttachments}
+            disabled={working === "experimentalSkillAttachments" || manual || runtimeBusy}
+            onChange={(value) => {
+              setApplying(value);
+              void run("experimentalSkillAttachments", () => api.setSkillAttachments(value), true)
+                .finally(() => setApplying(null));
+            }}
           />
         </Row>
+        {applying !== null && (
+          <p className="muted" role="status">
+            {t("正在应用，运行服务将重启…", "Applying; the runtime will restart…")}
+          </p>
+        )}
       </details>
       {message && (
         <Feedback

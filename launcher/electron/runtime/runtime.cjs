@@ -1000,7 +1000,7 @@ class RuntimeHost {
     const budget = requested === true ? "triple" : requested === false ? "standard" : requested;
     if (!CONTEXT_BUDGET_FLAGS[budget]) throw new Error("Invalid context budget / 上下文预算无效");
     if (budget === "triple" && (current.config.browserInteractionMode === "manual" || !current.config.experimentalContextFiles)) {
-      throw new Error("Enable Context as File before selecting triple budget / 请先开启上下文文件传输");
+      throw new Error("Enable the context file fallback before selecting triple budget / 请先开启超长上下文用文件发送");
     }
     const development = this.launcherProfile === "development";
     const args = [development ? "dev" : "setup", ...(development ? ["setup"] : []),
@@ -1020,6 +1020,61 @@ class RuntimeHost {
       budgetChanged: updated.contextBudget !== current.config.contextBudget };
   }
 
+  /**
+   * Apply context and conversation settings saved together on the runtime parameters page in one
+   * setup transaction, so several changes restart the runtime once.
+   */
+  async setRuntimePreferences(patch) {
+    if (this.currentOperation()) throw new Error(`Another launcher operation is active: ${this.currentOperation()}`);
+    const current = this.runtimeConfigSnapshot();
+    if (!current.configured) throw new Error("Initialize the runtime first / 请先初始化运行服务");
+    const keys = Object.keys(patch ?? {});
+    if (!keys.length) throw new Error("No context or conversation settings to apply");
+    for (const key of keys) {
+      const value = patch[key];
+      if (key === "contextBudget" ? !CONTEXT_BUDGET_FLAGS[value]
+        : !["experimentalContextFiles", "experimentalFreshConversationPerTurn", "useSavedChats"].includes(key) || typeof value !== "boolean") {
+        throw new Error("Invalid context or conversation setting / 上下文与对话设置无效");
+      }
+    }
+    const manual = (current.config?.browserInteractionMode ?? this.browserInteractionMode()) === "manual";
+    if (manual && keys.some(key => key !== "useSavedChats")) {
+      throw new Error("Only the chat history setting is available in Zero Risk mode / 手动模式只能设置聊天记录");
+    }
+    const files = patch.experimentalContextFiles ?? current.config?.experimentalContextFiles === true;
+    if (patch.contextBudget === "triple" && !files) {
+      throw new Error("Enable the context file fallback before selecting triple budget / 请先开启超长上下文用文件发送");
+    }
+    const development = this.launcherProfile === "development";
+    const args = [
+      ...(development ? ["dev", "setup"] : ["setup"]),
+      setupModeFlag(current.mode),
+      "--browser-host-descriptor", this.browserDescriptorPath,
+      ...this.browserInteractionArgs(),
+      "--acknowledge-unofficial",
+      ...(development ? [] : ["--replace-codex-route", "--restart-service"]),
+      ...(patch.experimentalContextFiles === undefined ? [] : [patch.experimentalContextFiles ? "--context-files" : "--no-context-files"]),
+      ...(patch.contextBudget === undefined ? [] : [CONTEXT_BUDGET_FLAGS[patch.contextBudget]]),
+      ...(patch.experimentalFreshConversationPerTurn === undefined ? []
+        : [patch.experimentalFreshConversationPerTurn ? "--fresh-conversation" : "--retained-conversation"]),
+      ...(patch.useSavedChats === undefined ? [] : [patch.useSavedChats ? "--saved-chats" : "--temporary-chats"]),
+    ];
+    if (current.config?.autoApproveToolCalls === true) args.push("--auto-approve-tool-calls");
+    const options = { message: "Updating context and conversation settings",
+      successMessage: "Context and conversation settings updated", timeoutMs: CORE_SETUP_TIMEOUT_MS };
+    const result = development
+      ? await this.runDevSetup("runtime-preferences", args, options)
+      : await this.runSetup("runtime-preferences", args, options);
+    const updated = this.runtimeConfigSnapshot().config;
+    return { ...result, ...normalizeContextWindows(updated),
+      experimentalContextFiles: updated?.experimentalContextFiles === true,
+      experimentalContextTripleBudget: updated?.experimentalContextTripleBudget === true,
+      contextBudget: updated?.contextBudget, contextPreferenceSources: updated?.contextPreferenceSources,
+      experimentalFreshConversationPerTurn: updated?.experimentalFreshConversationPerTurn === true,
+      useSavedChats: updated?.useSavedChats === true,
+      budgetChanged: updated?.contextBudget !== current.config?.contextBudget };
+  }
+
   async setContextTripleBudget(enabled) {
     return this.setContextPreferences({ experimentalContextTripleBudget: enabled === true });
   }
@@ -1033,7 +1088,7 @@ class RuntimeHost {
     }
     const experimentalContextFiles = patch.experimentalContextFiles ?? current.config?.experimentalContextFiles === true;
     if (patch.experimentalContextTripleBudget === true && !experimentalContextFiles) {
-      throw new Error("Enable Context as File before selecting its triple context budget");
+      throw new Error("Enable the context file fallback before selecting its triple context budget");
     }
     const experimentalContextTripleBudget = experimentalContextFiles
       && (patch.experimentalContextTripleBudget ?? current.config?.experimentalContextTripleBudget === true);

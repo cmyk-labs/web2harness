@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld("codexWebLauncher", {
   queueStatus: () => ipcRenderer.invoke("launcher:queue-status"),
   queryQueue: (query) => ipcRenderer.invoke("launcher:queue-query", query),
   saveQueueSettings: (settings, expectedRevision, parameters, parameterEdits) => ipcRenderer.invoke("launcher:queue-settings", settings, expectedRevision, parameters, parameterEdits),
+  saveRuntimeSettings: (preferences, settings, expectedRevision, parameters, parameterEdits) => ipcRenderer.invoke("launcher:runtime-settings", preferences, settings, expectedRevision, parameters, parameterEdits),
   controlQueue: (action, id, recoveryToken) => ipcRenderer.invoke("launcher:queue-control", action, id, recoveryToken),
   getLimits: () => ipcRenderer.invoke("launcher:limits"),
   setupLimits: () => ipcRenderer.invoke("launcher:limits-setup"),
