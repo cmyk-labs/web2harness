@@ -15,7 +15,6 @@ import { type CodexAssistantContentPart, type CodexContentPart, type CodexMessag
 import { COMPACT_PROMPT, isReadableCompactionSummaryText } from "../../../responses/compaction";
 import { modelToolChoice } from "../../../responses/tool-choice";
 import { CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "../model";
-import { compiledChatGptWebMessagesFit } from "./input-tokens";
 
 export interface ChatGptWebPromptImage {
   ref: string;
@@ -397,14 +396,7 @@ export function compileChatGptWebPrompt(
       ...transportResume,
       "</codex_bridge_protocol>",
     ].join("\n");
-    // ChatGPT reads an attached context file through excerpt retrieval, which can leave the model
-    // without parts of the task. Under the standard budget the prompt stays inline whenever it fits
-    // one browser message (a compaction prompt also within its JSON budget); the triple budget
-    // keeps the file transport.
-    const fitsInline = () => compiledChatGptWebMessagesFit({ text, images, ...attachments }, parsed.modelId, mode.effort, capabilities)
-      && !(parsed._compactionRequest && chatGptPromptJsonBytes(text) > CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET);
-    if (contextFilesEnabled && Buffer.byteLength(envelopeJson, "utf8") > CHATGPT_CONTEXT_FILE_THRESHOLD_BYTES
-      && (capabilities.experimentalContextTripleBudget === true || !fitsInline())) {
+    if (contextFilesEnabled && Buffer.byteLength(envelopeJson, "utf8") > CHATGPT_CONTEXT_FILE_THRESHOLD_BYTES) {
       const contextFile = createContextFile(envelopeJson);
       const reference = [
         "<codex_context_file>",

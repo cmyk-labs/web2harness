@@ -42,12 +42,9 @@ test.each([
 
 
 test("context files preserve whole records and use one physical message", () => {
-  // The standard budget sends ~90k Pro message tokens inline; the triple budget attaches them.
-  const standard = compileChatGptWebPrompt(request("word ".repeat(90_000)), capabilities, undefined, { experimentalContextFiles: true });
-  expect(standard.contextFile).toBeUndefined();
-  for (const [text, budget] of [["word ".repeat(90_000), { experimentalContextTripleBudget: true }], ["x".repeat(600_000), {}]] as const) {
+  for (const text of ["word ".repeat(90_000), "x".repeat(600_000)]) {
     const parsed = request(text);
-    const compiled = compileChatGptWebPrompt(parsed, { ...capabilities, ...budget }, undefined, { experimentalContextFiles: true });
+    const compiled = compileChatGptWebPrompt(parsed, capabilities, undefined, { experimentalContextFiles: true });
     expect(compiled.contextFile).toBeDefined();
     expect(JSON.parse(compiled.contextFile!.text).messages[0].content).toBe(text);
     expect(compiledChatGptWebMessages(compiled)).toEqual([compiled.text]);
