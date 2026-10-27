@@ -3,6 +3,7 @@ import { diagnosticContext, diagnosticError, diagnosticEvent } from "../../../di
 import { abortWithDiagnostic, correlationContext, parseInterruption, readInterruption, type InterruptionEvidence } from "../../../interruption-diagnostics";
 import { isCompletionFenceState, isCompletionFenceCommit, type CompletionFenceState, type CompletionFenceCommit } from "../tools/completion-fence";
 import { validateContextFile } from "../prompt/context-attachments";
+import { validateStagedContext } from "../prompt/staged-context";
 import { validateInputFiles } from "../prompt/file-attachments";
 import { validateSkillFiles } from "../prompt/skill-attachments";
 import { createInterface } from "node:readline";
@@ -461,7 +462,7 @@ input.on("line", line => {
       abortTurn(message.id, "helper_protocol");
       return;
     }
-    try { validateSkillFiles(prepared.skillFiles); validateContextFile(prepared.contextFile); validateInputFiles(prepared.files); }
+    try { validateSkillFiles(prepared.skillFiles); validateContextFile(prepared.contextFile); validateStagedContext(prepared); validateInputFiles(prepared.files); }
     catch (error) {
       writeProtocol(browserHelperError(message.id, error));
       abortTurn(message.id, "helper_protocol");
@@ -567,4 +568,4 @@ process.once("SIGTERM", () => {
 });
 
 // Advertise the optional frames this helper understands so the daemon can negotiate them explicitly.
-writeProtocol({ type: "ready", features: ["progress", "tool-boundary-ack", "completion-fence", "browser-reply-fence", "mcp-delivery-observation", "context-file", "skill-attachments", "input-files", "attachment-timeout"] });
+writeProtocol({ type: "ready", features: ["progress", "tool-boundary-ack", "completion-fence", "browser-reply-fence", "mcp-delivery-observation", "context-file", "staged-context", "skill-attachments", "input-files", "attachment-timeout"] });

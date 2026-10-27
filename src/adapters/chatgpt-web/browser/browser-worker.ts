@@ -45,7 +45,9 @@ import {
   compiledChatGptWebMaxMessageChars,
   estimateChatGptWebImageTokens,
   estimateCompiledChatGptWebMessageTokens,
+  CHATGPT_WEB_STAGE_EFFORT,
 } from "../prompt/input-tokens";
+import { stagedContextAcknowledgement } from "../prompt/staged-context";
 import type { CompiledChatGptWebPrompt } from "../prompt/compile";
 import { readChatGptUserMessage } from "./user-message";
 import { attachChatGptFilesWithRetry } from "./attachment-retry";
@@ -215,6 +217,8 @@ export async function closeChatGptBrowserWorkers(): Promise<void> {
   }
 }
 export const CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS = 60_000;
+/** A staged context part only needs a short acknowledgement; generation stops long before this. */
+export const CHATGPT_CONTEXT_STAGE_REPLY_TIMEOUT_MS = 180_000;
 export const MAX_CHATGPT_CONNECTOR_TRIGGER_ATTEMPTS = 3;
 const CHATGPT_CONNECTOR_MENTION_QUERY = "@codex";
 const CHATGPT_CONNECTOR_ACTION_TIMEOUT_MS = 60_000;
@@ -3199,6 +3203,108 @@ export class ChatGptBrowserWorker {
     return evidence;
   }
 
+  /**
+   * Send the leading parts of a staged context in order, each as its own message under its own
+   * send permit and usage receipt, and wait for its reply before the next one. Parts use the
+   * low-effort mode; the selected mode answers the final message. Their replies never reach Codex.
+   */
+  private async sendContextStages(page: Page, turn: BrowserTurn, stages: readonly string[], options: {
+    capabilities: ChatGptWebCapabilities; trackUsage: boolean; expectedConversationId?: string;
+    captureDiagnostic: (checkpoint: string) => Promise<void>;
+    usageFor: (mode: SelectedChatGptWebModelMode) => Promise<ReturnType<typeof createUsageDelivery> | undefined>;
+    usageWrites: Promise<void>[];
+  }): Promise<void> {
+    const { captureDiagnostic, expectedConversationId } = options;
+    const parts = stages.length + 1;
+    const queueTarget = turn.queueTicket ? await this.requestQueueTarget() : undefined;
+    const within = (stageSignal: AbortSignal) => turn.abortSignal ? AbortSignal.any([stageSignal, turn.abortSignal]) : stageSignal;
+    for (const [index, stage] of stages.entries()) {
+      const part = index + 1;
+      const mode = await this.runStage(turn.traceId, "context_stage_effort_selection", undefined, stageSignal => this.selectModelAndEffort(
+        page, turn.modelId, CHATGPT_WEB_STAGE_EFFORT, options.capabilities, captureDiagnostic, options.trackUsage, turn.modelFamily, within(stageSignal)));
+      const baseline = await this.captureSubmissionBaseline(page, stage);
+      await this.runStage(turn.traceId, "context_stage_attachment", undefined, stageSignal => this.attachPromptWithCompactionRetry(
+        page, stage, mode.localTools, false, baseline, captureDiagnostic, within(stageSignal), false, undefined, part > 1, mode.thinkEnabled));
+      const sendMethod = await this.runStage(turn.traceId, "context_stage_send_preflight", undefined, async stageSignal => {
+        await this.assertSelectedEffort(page, mode, true, within(stageSignal));
+        assertSavedChatIdentity(page, expectedConversationId);
+        return this.prepareSendMethod(page, turn.abortSignal);
+      });
+      const assistantTurnsBefore = (await readChatGptReadiness(page, 2_000).catch(() => undefined))?.assistantTurns;
+      const usage = await options.usageFor(mode);
+      const permit = turn.queueTicket ? await waitForSendPermit(queueTarget!, turn.queueTicket, turn.abortSignal) : undefined;
+      const source = new ChatGptResponseStream();
+      let activated = false, acknowledged = false;
+      try {
+        await source.attach(page);
+        await this.runStage(turn.traceId, "context_stage_send", undefined, stageSignal => this.sendAttachedPrompt(
+          page, baseline, captureDiagnostic, within(stageSignal), turn.externalProgress, {
+            onSendActivated: async () => {
+              await this.assertSelectedEffort(page, mode, false, within(stageSignal));
+              assertSavedChatIdentity(page, expectedConversationId);
+              // Once any part is sent, this round is never resent as if nothing had been submitted.
+              if (part === 1) await turn.onSendActivated?.();
+              source.activate(stage, expectedConversationId);
+              usage?.activate();
+              activated = true;
+            },
+            onSubmitted: async () => {
+              if (turn.queueTicket && permit) await queueRequest(queueTarget!, "send-end", { ...turn.queueTicket, permit, outcome: "staged" });
+              acknowledged = true;
+              if (usage) options.usageWrites.push(usage.submitted());
+            },
+          }, undefined, undefined, () => source.submissionAccepted(), sendMethod));
+        await this.waitForContextStageReply(page, source, assistantTurnsBefore, part, parts, turn.traceId, turn.abortSignal);
+      } catch (error) {
+        if (turn.queueTicket && permit && !acknowledged) {
+          try { await queueRequest(queueTarget!, "send-end", { ...turn.queueTicket, permit, outcome: activated ? "unknown" : "not-sent" }); }
+          catch { /* Queue settlement preserves the unresolved permit and pauses dispatch. */ }
+        }
+        throwIfPromptAttachmentAborted(turn.abortSignal);
+        if (activated && !acknowledged && !(error instanceof ChatGptWebAdapterError)) {
+          throw new ChatGptWebAdapterError(`ChatGPT did not confirm part ${part} of ${parts} of the staged context. No further input was sent; inspect this task before retrying it.`, {
+            status: 502, errorType: "server_error", code: "chatgpt_send_outcome_unknown", retryable: false, cause: error,
+          });
+        }
+        throw error;
+      } finally {
+        await source.detach();
+      }
+      diagnosticEvent("info", "browser.context_stage_acknowledged", { traceId: turn.traceId, part, parts });
+      await captureDiagnostic(`context-stage-${part}-acknowledged`);
+    }
+  }
+
+  /** A part is done when its reply completes; an unobservable stream falls back to the page's turn state. */
+  private async waitForContextStageReply(page: Page, source: ChatGptResponseStream, assistantTurnsBefore: number | undefined,
+    part: number, parts: number, traceId: string, signal?: AbortSignal): Promise<void> {
+    const failure = (reason: string) => new ChatGptWebAdapterError(
+      `ChatGPT did not complete its reply to part ${part} of ${parts} of the staged context (${reason}). The task message was not sent.`,
+      { status: 502, errorType: "server_error", code: "chatgpt_context_stage_failed", retryable: false });
+    const deadline = Date.now() + CHATGPT_CONTEXT_STAGE_REPLY_TIMEOUT_MS;
+    let idleReads = 0;
+    for (;;) {
+      throwIfPromptAttachmentAborted(signal);
+      if (page.isClosed()) throw chatGptBrowserTabClosedError();
+      const result = source.result();
+      if (result.state === "complete") {
+        if (result.text.trim() !== stagedContextAcknowledgement(part, parts)) {
+          diagnosticEvent("warning", "browser.context_stage_reply_unexpected", { traceId, part, parts, chars: result.text.length });
+        }
+        return;
+      }
+      if (result.state === "rejected" && responseSourceBlocksFallback(result)) throw failure(result.reason);
+      if (result.state !== "collecting") {
+        const readiness = await readChatGptReadiness(page, 2_000).catch(() => undefined);
+        idleReads = readiness && assistantTurnsBefore !== undefined && readiness.assistantTurns > assistantTurnsBefore
+          && readiness.stopButtons === 0 ? idleReads + 1 : 0;
+        if (idleReads >= 2) return;
+      }
+      if (Date.now() >= deadline) throw failure("timeout");
+      await withBrowserTurnAbort(new Promise(resolveSleep => setTimeout(resolveSleep, 500)), signal);
+    }
+  }
+
   private async resetCompactionComposerForRetry(
     page: Page,
     baseline: ChatGptSubmissionBaseline,
@@ -3763,7 +3869,7 @@ export class ChatGptBrowserWorker {
         && this.config.browserHostDescriptorPath !== undefined;
       await diagnostics.capture(page, "browser-page-acquired");
       console.info(
-        `[chatgpt-web] browser turn ${turn.traceId} opened (transport=${prepared.contextFile ? "context-file" : "inline"}, maxMessageChars=${maxMessageChars}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length}, compactionTrimmedMessages=${prepared.trimmedCompactionMessages ?? 0})`,
+        `[chatgpt-web] browser turn ${turn.traceId} opened (transport=${prepared.contextFile ? "context-file" : prepared.stages ? `staged-${prepared.stages.length + 1}` : "inline"}, maxMessageChars=${maxMessageChars}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length}, compactionTrimmedMessages=${prepared.trimmedCompactionMessages ?? 0})`,
       );
       if (!reuseConversation) {
         try { await this.runStage(
@@ -3809,12 +3915,9 @@ export class ChatGptBrowserWorker {
           turn.abortSignal ? AbortSignal.any([stageSignal, turn.abortSignal]) : stageSignal,
         )
       );
-      let mode = await this.runStage(turn.traceId, "effort_selection", undefined, selectRequestedMode);
-      await diagnostics.capture(page, "effort-selection-complete");
-
-      // One receipt per confirmed task submission, including its click/Enter fallback.
-      // The ID survives observation recovery and is not regenerated by stream attachment.
-      const usageSubmission = async () => {
+      // One receipt per confirmed submission, including its click/Enter fallback, for the mode
+      // that sent it. The ID survives observation recovery and is not regenerated by stream attachment.
+      const usageFor = async (selected: SelectedChatGptWebModelMode) => {
         if (!trackUsage) return undefined;
         let identity: { accountKey: string; plan: ReturnType<typeof chatGptUsagePlan> } | undefined;
         try {
@@ -3823,10 +3926,18 @@ export class ChatGptBrowserWorker {
         } catch {
           // A missing identity is reported as a tracking gap, never charged to the previous account.
         }
-        const model = mode.usageModel ?? (mode.effort === "max" ? "pro-unknown" : "other");
+        const model = selected.usageModel ?? (selected.effort === "max" ? "pro-unknown" : "other");
         return createUsageDelivery({ descriptorPath: this.config.browserHostDescriptorPath!, traceId: turn.traceId,
-          identity, model, effort: mode.effort, purpose: turn.usagePurpose ?? (turn.compaction ? "compaction" : "task") });
+          identity, model, effort: selected.effort, purpose: turn.usagePurpose ?? (turn.compaction ? "compaction" : "task") });
       };
+      // The leading parts of a staged context precede the task message in the same conversation.
+      if (prepared.stages?.length) {
+        await this.sendContextStages(page, turn, prepared.stages, { capabilities: browserCapabilities, trackUsage,
+          expectedConversationId, captureDiagnostic: checkpoint => diagnostics.capture(page, checkpoint), usageFor, usageWrites });
+      }
+      let mode = await this.runStage(turn.traceId, "effort_selection", undefined, selectRequestedMode);
+      await diagnostics.capture(page, "effort-selection-complete");
+      const usageSubmission = () => usageFor(mode);
 
       let finalPrompt = prepared.text;
       let submissionBaseline = await this.captureSubmissionBaseline(page, finalPrompt);

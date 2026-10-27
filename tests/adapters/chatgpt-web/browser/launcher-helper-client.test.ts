@@ -570,3 +570,36 @@ for (const kind of ["skill", "input", "handoff"] as const) test(`an older helper
   expect(sent).toEqual(["run", "abort"]);
   expect(released).toBe(true);
 });
+
+test("launcher helper protocol forwards staged context only to a helper that sends stages", async () => {
+  for (const features of [["staged-context"], []]) {
+    const sent: Record<string, unknown>[] = [];
+    const client = new LauncherBrowserHelperClient({
+      appName: "Codex Native2 DEV", browserHost: "launcher", browserHostDescriptorPath: "/durable/launcher.json",
+      storageStatePath: "/durable/unused-state.json", chromeExecutablePath: "/durable/unused-chrome",
+      turnTimeoutMs: 60_000, headed: true, autoApproveToolCalls: false, useSavedChats: false,
+    });
+    const internal = client as unknown as { child?: unknown; ensureChild(): Promise<void>;
+      send(message: Record<string, unknown>): Promise<void>; handleLine(child: unknown, line: string): void };
+    const child = {};
+    internal.child = child;
+    internal.handleLine(child, JSON.stringify({ type: "ready", features }));
+    internal.ensureChild = async () => {};
+    internal.send = async message => {
+      sent.push(message);
+      if (message.type === "run") queueMicrotask(() => internal.handleLine(child, JSON.stringify({ type: "event", id: message.id, event: "prepared_selected", reused: false })));
+      else if (message.type === "prepared_selected_ack") queueMicrotask(() => internal.handleLine(child, JSON.stringify({ type: "result", id: message.id, text: "done" })));
+      // A local protocol failure aborts the helper turn; the helper then reports the abort.
+      else if (message.type === "abort") queueMicrotask(() => internal.handleLine(child, JSON.stringify({ type: "error", id: message.id, message: "aborted", name: "AbortError" })));
+    };
+    const run = client.run({ traceId: `staged-${features.length}`, modelId: "gpt-5.6-sol", reasoning: "high",
+      capabilities: { localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: true },
+      prepare: async () => ({ text: "final", images: [], stages: ["part 1", "part 2"], release() {} }), onTextDelta() {} });
+    if (features.length) {
+      await expect(run).resolves.toBe("done");
+      expect(sent.find(message => message.type === "prepared_selected_ack")).toMatchObject({ prepared: { text: "final", stages: ["part 1", "part 2"] } });
+    } else {
+      await expect(run).rejects.toThrow("does not support staged context");
+    }
+  }
+});

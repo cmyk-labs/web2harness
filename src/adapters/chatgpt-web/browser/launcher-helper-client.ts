@@ -542,6 +542,9 @@ export class LauncherBrowserHelperClient {
           if (prepared.skillFiles?.length && !this.helperFeatures.has("skill-attachments")) {
             throw new Error("Launcher browser helper does not support skill attachments; update or restart the launcher");
           }
+          if (prepared.stages?.length && !this.helperFeatures.has("staged-context")) {
+            throw new Error("Launcher browser helper does not support staged context; update or restart the launcher");
+          }
           return Promise.resolve(pending.turn.onPreparedSelected?.(message.reused)).then(() => {
             if (this.pending.get(message.id) !== pending) return;
             return this.send({
@@ -554,6 +557,7 @@ export class LauncherBrowserHelperClient {
                 ...(prepared.files ? { files: prepared.files } : {}),
                 ...(prepared.skillFiles ? { skillFiles: prepared.skillFiles } : {}),
                 ...(prepared.contextFile ? { contextFile: prepared.contextFile } : {}),
+                ...(prepared.stages ? { stages: prepared.stages } : {}),
                 ...(prepared.trimmedCompactionMessages !== undefined
                   ? { trimmedCompactionMessages: prepared.trimmedCompactionMessages }
                   : {}),

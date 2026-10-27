@@ -27,6 +27,16 @@ export interface StageContextOptions {
   maxMessages?: number;
 }
 
+/** Leading messages cross the helper boundary as plain strings; they never accompany a context file. */
+export function validateStagedContext(prepared: { stages?: unknown; contextFile?: unknown }): void {
+  if (prepared.stages === undefined) return;
+  const { stages } = prepared;
+  if (!Array.isArray(stages) || stages.length === 0 || stages.length >= CHATGPT_CONTEXT_MAX_MESSAGES
+    || stages.some(stage => typeof stage !== "string" || stage.length === 0) || prepared.contextFile !== undefined) {
+    throw new Error("Invalid staged context");
+  }
+}
+
 export function stagedContextAcknowledgement(part: number, parts: number): string {
   return `ACK ${part}/${parts}`;
 }
