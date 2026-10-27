@@ -100,13 +100,13 @@ Linux 构建按工作流准备兼容 libnotify 和自有 AppImage 工具集。ar
 
 所有新版发布均要求离线设备授权。通过 `WEB2HARNESS_LICENSE_KEYS_FILE` 提供正式公钥清单，发布工作流读取纯公钥仓库变量 `WEB2HARNESS_LICENSE_PUBLIC_KEYS_JSON`。私钥和独立签发工具不得进入 Git 或 CI，详见[授权说明](licensing.zh-CN.md)。CI 夹具包使用临时开发公钥，不得发布。现有能力基线之外必须执行 CAP-006。
 
-`scripts/build-runtime-bundle.ts` 构建 CLI 和浏览器 helper，安装生产依赖，嵌入 Bun，并写入包含文件哈希和包身份的 manifest。验证迁移后的包，不能只验证源码树：
+`scripts/build-runtime-bundle.ts` 构建 CLI、中断 hook 和浏览器 helper，嵌入 Bun，并写入包含文件哈希和包身份的 manifest。入口文件打包全部依赖，只有运行时从 `node_modules` 加载的除外：`playwright-core`（及其 BiDi 浏览器类型使用的 `chromium-bidi`）和 `tiktoken`（WebAssembly）。只安装这些包及其生产依赖，包内文件因此只有几百个；`THIRD_PARTY_NOTICES.txt` 仍涵盖所有被打包的依赖。验证迁移后的包，不能只验证源码树：
 
 ```bash
 bun run smoke
 ```
 
-冒烟检查版本、manifest、不含临时构建路径、tokenizer/Playwright/MCP/Markdown 资源、helper 加载、HTTP 回退与失败行为、认证生命周期控制和正常退出。精简后的包仍须保留可执行资源与许可文件。helper 能加载不代表真实安装或工具任务能运行。
+冒烟检查版本、manifest、不含临时构建路径、留在 `node_modules` 的 tokenizer/Playwright 资源及其中不含已打包依赖、经 stdio 列出 MCP 工具、helper 加载、HTTP 回退与失败行为、认证生命周期控制和正常退出。精简后的包仍须保留可执行资源与许可文件。helper 能加载不代表真实安装或工具任务能运行。
 
 ### Windows 内嵌 Bun 回归
 

@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -62,16 +62,51 @@ const resourceSmoke = Bun.spawnSync([runtimeExecutable, "-e", `
   if (encoder.encode('runtime resource check').length === 0) throw Error('Tokenizer failed');
   encoder.free();
   if (require('playwright-core').chromium.name() !== 'chromium') throw Error('Playwright failed');
-  require('@modelcontextprotocol/sdk/server/mcp.js');
-  const Turndown = require('turndown');
-  const markdown = new Turndown().turndown('<p>runtime resource check</p>');
-  if (markdown !== 'runtime resource check') throw Error('Markdown failed');
+  require('chromium-bidi/lib/cjs/bidiMapper/BidiMapper');
+  require('chromium-bidi/lib/cjs/cdp/CdpConnection');
 `], { cwd: join(runtimeRoot, "app"), stdout: "pipe", stderr: "pipe" });
 if (resourceSmoke.exitCode !== 0) throw new Error(`Relocated runtime resources failed: ${resourceSmoke.stderr.toString()}`);
+// Every other dependency is bundled into the entry files.
+for (const bundled of ["@modelcontextprotocol/sdk", "turndown", "zod"]) {
+  if (existsSync(join(runtimeRoot, "app", "node_modules", ...bundled.split("/")))) {
+    throw new Error(`Runtime ships a bundled dependency in node_modules: ${bundled}`);
+  }
+}
 const helperSmoke = Bun.spawnSync(["node", join(runtimeRoot, "app", "browser-helper.cjs")], {
   cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe",
 });
 if (helperSmoke.exitCode !== 0) throw new Error(`Relocated Node browser helper failed: ${helperSmoke.stderr.toString()}`);
+
+// The bundled MCP SDK and schemas list tools over stdio; no broker is contacted before a tool call.
+const mcpHome = join(root, "mcp-state");
+const mcp = Bun.spawn([...runtimeCommand, "mcp", "--broker-socket", defaultBrokerEndpoint(mcpHome)], {
+  env: { ...process.env, WEB2HARNESS_HOME: mcpHome }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+});
+let mcpTools: unknown;
+try {
+  for (const message of [
+    { jsonrpc: "2.0", id: 1, method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "release-smoke", version: VERSION } } },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 2, method: "tools/list" },
+  ]) mcp.stdin.write(`${JSON.stringify(message)}\n`);
+  await mcp.stdin.flush();
+  const reader = mcp.stdout.getReader();
+  const deadline = Date.now() + 10_000;
+  let output = "";
+  while (mcpTools === undefined) {
+    const chunk = await Promise.race([reader.read(), Bun.sleep(Math.max(0, deadline - Date.now())).then(() => null)]);
+    if (!chunk || chunk.done) break;
+    output += new TextDecoder().decode(chunk.value);
+    for (const line of output.split("\n").slice(0, -1)) {
+      const reply = JSON.parse(line) as { id?: number; result?: { tools?: unknown } };
+      if (reply.id === 2) mcpTools = reply.result?.tools ?? null;
+    }
+  }
+} finally { mcp.kill(); await mcp.exited; }
+if (!Array.isArray(mcpTools) || mcpTools.length === 0) {
+  throw new Error(`Relocated MCP server did not list tools: ${await new Response(mcp.stderr).text()}`);
+}
 
 const appHome = join(root, "app-state");
 const codexHome = join(root, "codex");

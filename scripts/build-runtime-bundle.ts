@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { VERSION } from "../src/version";
-import { pruneRuntimeDevelopmentFiles } from "./runtime-distribution";
+import { pruneRuntimeDevelopmentFiles, retainRuntimePackages } from "./runtime-distribution";
 import { readTrustedKeysFile } from "../src/licensing/keys";
 import { candidateIdentity } from "../launcher/shared/candidate-identity.cjs";
 
@@ -60,6 +60,11 @@ if (positional.length > 1 || positional.some(arg => arg.startsWith("--"))) throw
 const output = resolve(positional[0] ?? join(root, "dist", "runtime"));
 const licenseDefine = { __WEB2HARNESS_LICENSE_KEYS__: JSON.stringify(licenseKeys), __WEB2HARNESS_SOURCE_ID__: JSON.stringify(candidate.sourceId) };
 const appDir = join(output, "app");
+// Only these packages load from node_modules at runtime; the entry files bundle every other
+// dependency, so setup copies and checks a few hundred files instead of thousands. Playwright
+// reads its own package files and loads chromium-bidi for its BiDi browser type; tiktoken
+// loads its WebAssembly from its package directory.
+const runtimePackages = ["playwright-core", "chromium-bidi", "tiktoken"];
 const runtimeDir = join(output, "runtime");
 const binDir = join(output, "bin");
 
@@ -73,8 +78,7 @@ const build = await Bun.build({
   target: "bun",
   define: licenseDefine,
   minify: true,
-  external: ["playwright-core"],
-  packages: "external",
+  external: runtimePackages,
   outdir: appDir,
   naming: "cli.js",
 });
@@ -87,7 +91,7 @@ const interruptBuild = await Bun.build({
   target: "bun",
   define: licenseDefine,
   minify: true,
-  packages: "external",
+  external: runtimePackages,
   outdir: appDir,
   naming: "interrupt-hook.js",
 });
@@ -101,8 +105,7 @@ const browserHelperBuild = await Bun.build({
   define: licenseDefine,
   format: "cjs",
   minify: true,
-  external: ["playwright-core"],
-  packages: "external",
+  external: runtimePackages,
   outdir: appDir,
   naming: "browser-helper.cjs",
 });
@@ -121,8 +124,9 @@ if (install.exitCode !== 0) {
   throw new Error(`Runtime dependencies failed to install: ${install.stderr.toString() || install.stdout.toString()}`);
 }
 const bunName = process.platform === "win32" ? "bun.exe" : "bun";
+const retainedPackages = retainRuntimePackages(join(appDir, "node_modules"), runtimePackages);
 const omittedDevelopmentFiles = pruneRuntimeDevelopmentFiles(join(appDir, "node_modules"));
-process.stdout.write(`Runtime distribution omitted ${omittedDevelopmentFiles.files} development files (${omittedDevelopmentFiles.bytes} bytes).\n`);
+process.stdout.write(`Runtime distribution retained ${retainedPackages.join(", ")} and omitted ${omittedDevelopmentFiles.files} development files (${omittedDevelopmentFiles.bytes} bytes).\n`);
 cpSync(embeddedBunExecutable(), join(runtimeDir, bunName));
 if (process.platform !== "win32") chmodSync(join(runtimeDir, bunName), 0o755);
 
@@ -240,7 +244,7 @@ writeFileSync(join(output, "manifest.json"), `${JSON.stringify({
   launcher: `bin/${launcherName}`,
   entrypoint: "app/cli.js",
   playwright: JSON.parse(readFileSync(playwrightPackage, "utf8")).version,
-  distribution: { omittedDevelopmentFiles },
+  distribution: { retainedPackages, omittedDevelopmentFiles },
   licensing: { required: true, purpose: licenseKeys.purpose, keyIds: Object.keys(licenseKeys.keys) },
   files,
 }, null, 2)}\n`);

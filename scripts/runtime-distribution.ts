@@ -1,5 +1,5 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync } from "node:fs";
-import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 
 const isLicense = (name: string) => /^(?:licen[cs]e|copying|copyright|notice)(?:[.-]|$)/i.test(name);
 // Audited package-root test suites, not arbitrary directories named "test" inside runtime code.
@@ -57,4 +57,45 @@ export function pruneRuntimeDevelopmentFiles(dependencies: string): { files: num
   };
   visit(root);
   return removed;
+}
+
+/**
+ * Keep only the named packages and their production dependencies; the entry files bundle every
+ * other package. Apply only to newly built staging dependencies, never the checkout's node_modules.
+ */
+export function retainRuntimePackages(dependencies: string, packages: string[]): string[] {
+  const root = realpathSync(dependencies);
+  const retained = new Set<string>();
+  const visited = new Set<string>();
+  const resolvePackage = (name: string, from: string): string | undefined => {
+    // Node resolution, bounded by the staging dependency tree.
+    for (let cursor = from; ; cursor = dirname(cursor)) {
+      const candidate = join(cursor, "node_modules", ...name.split("/"));
+      if (existsSync(join(candidate, "package.json"))) return candidate;
+      if (cursor === dirname(root)) return undefined;
+    }
+  };
+  const visit = (name: string, from: string, optional: boolean): void => {
+    const directory = resolvePackage(name, from);
+    if (!directory) {
+      if (optional) return;
+      throw new Error(`Runtime package is missing from staging dependencies: ${name}`);
+    }
+    if (visited.has(directory)) return;
+    visited.add(directory);
+    const [scope, entry] = relative(root, directory).split(sep);
+    retained.add(scope.startsWith("@") ? `${scope}/${entry}` : scope);
+    const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>; optionalDependencies?: Record<string, string>;
+    };
+    for (const dependency of Object.keys(manifest.dependencies ?? {})) visit(dependency, directory, false);
+    for (const dependency of Object.keys(manifest.optionalDependencies ?? {})) visit(dependency, directory, true);
+  };
+  for (const name of packages) visit(name, dirname(root), false);
+  for (const entry of readdirSync(root)) {
+    const names = entry.startsWith("@") ? readdirSync(join(root, entry)).map(name => `${entry}/${name}`) : [entry];
+    for (const name of names) if (!retained.has(name)) rmSync(join(root, ...name.split("/")), { recursive: true, force: true });
+    if (entry.startsWith("@") && readdirSync(join(root, entry)).length === 0) rmdirSync(join(root, entry));
+  }
+  return [...retained].sort();
 }

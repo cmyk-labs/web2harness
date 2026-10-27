@@ -100,13 +100,13 @@ Linux builds prepare compatible libnotify and an owned AppImage toolset using th
 
 All new releases require offline device licensing. Supply a production public manifest through `WEB2HARNESS_LICENSE_KEYS_FILE`; the release workflow reads the public-only repository variable `WEB2HARNESS_LICENSE_PUBLIC_KEYS_JSON`. Never place private signing keys or the privately maintained issuer in Git or CI. See [licensing](licensing.md). CI fixture packages use ephemeral development keys and must not be published. CAP-006 is required in addition to the existing capability baseline.
 
-`scripts/build-runtime-bundle.ts` builds the CLI and browser helper, installs production dependencies, embeds Bun, and writes a manifest with file hashes and bundle identity. Validate the relocated bundle, not just the source tree:
+`scripts/build-runtime-bundle.ts` builds the CLI, interrupt hook and browser helper, embeds Bun, and writes a manifest with file hashes and bundle identity. The entry files bundle every dependency except those loaded from `node_modules` at runtime: `playwright-core` (with `chromium-bidi` for its BiDi browser type) and `tiktoken` (its WebAssembly). Only those packages and their production dependencies are installed, which keeps the bundle to a few hundred files; `THIRD_PARTY_NOTICES.txt` still covers every bundled package. Validate the relocated bundle, not just the source tree:
 
 ```bash
 bun run smoke
 ```
 
-The smoke checks version identity, manifest, absence of ephemeral build paths, tokenizer/Playwright/MCP/Markdown resources, helper loading, HTTP fallback and failure behavior, authenticated lifecycle control, and graceful shutdown. Keep executable resources and licenses in the pruned bundle. A helper that loads successfully is not evidence that native installation or a real tool turn works.
+The smoke checks version identity, manifest, absence of ephemeral build paths, the tokenizer/Playwright resources left in `node_modules` and the absence of bundled packages there, MCP tool listing over stdio, helper loading, HTTP fallback and failure behavior, authenticated lifecycle control, and graceful shutdown. Keep executable resources and licenses in the pruned bundle. A helper that loads successfully is not evidence that native installation or a real tool turn works.
 
 ### Windows embedded Bun regression
 

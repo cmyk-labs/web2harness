@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdirSync, mkdtempSync, existsSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { pruneRuntimeDevelopmentFiles } from "../../scripts/runtime-distribution";
+import { pruneRuntimeDevelopmentFiles, retainRuntimePackages } from "../../scripts/runtime-distribution";
 
 test("distribution removes declarations and debug metadata while preserving executable resources and licenses", () => {
   const root = mkdtempSync(join(tmpdir(), "web2harness-distribution-"));
@@ -39,4 +39,25 @@ test("only audited package-root tests are removed, retaining notices and runtime
     expect(existsSync(join(root, "unknown/test/fixture.json"))).toBe(true);
     expect(existsSync(join(root, "qs/test/fixture.json"))).toBe(true);
   } finally { expect(root.startsWith(join(tmpdir(), "web2harness-distribution-tests-"))).toBe(true); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("only runtime-loaded packages and their production dependencies remain beside the bundles", () => {
+  const root = mkdtempSync(join(tmpdir(), "web2harness-distribution-retain-"));
+  const modules = join(root, "app", "node_modules");
+  const add = (directory: string, name: string, dependencies: Record<string, string> = {}, optionalDependencies = {}) => {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "package.json"), JSON.stringify({ name, version: "1.0.0", dependencies, optionalDependencies }));
+  };
+  try {
+    add(join(modules, "browser"), "browser", { shared: "1", schema: "1" }, { "absent-optional": "1" });
+    add(join(modules, "browser", "node_modules", "schema"), "schema", { hoisted: "1" });
+    add(join(modules, "@scope", "codec"), "@scope/codec");
+    for (const name of ["shared", "hoisted", "bundled", "@scope/bundled", "@other/bundled"]) add(join(modules, ...name.split("/")), name);
+    mkdirSync(join(modules, ".bin"));
+    writeFileSync(join(modules, ".bin", "browser"), "shim");
+    expect(retainRuntimePackages(modules, ["browser", "@scope/codec"])).toEqual(["@scope/codec", "browser", "hoisted", "shared"]);
+    for (const name of ["browser/node_modules/schema", "@scope/codec", "shared", "hoisted"]) expect(existsSync(join(modules, name))).toBe(true);
+    for (const name of ["bundled", "@scope/bundled", "@other", ".bin"]) expect(existsSync(join(modules, name))).toBe(false);
+    expect(() => retainRuntimePackages(modules, ["missing"])).toThrow(/missing from staging dependencies: missing/);
+  } finally { expect(root.startsWith(join(tmpdir(), "web2harness-distribution-retain-"))).toBe(true); rmSync(root, { recursive: true, force: true }); }
 });
