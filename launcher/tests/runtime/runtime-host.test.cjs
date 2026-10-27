@@ -1496,3 +1496,16 @@ test("context budget is explicit, disabled with transport, and transaction failu
   await assert.rejects(fixture.host.setContextTripleBudget(false), /fixture setup failure/);
   assert.equal(config.experimentalContextTripleBudget, true);
 });
+
+test("the three context budgets map to their setup flags; the triple toggle leaves a web-safe budget alone", async () => {
+  for (const [budget, flag] of [["web", "--web-context-budget"], ["standard", "--standard-context-budget"], ["triple", "--context-triple-budget"], [true, "--context-triple-budget"], [false, "--standard-context-budget"]]) {
+    const fixture = devHostFor({ mode: "native-tools", experimentalContextFiles: true, contextBudget: "web" });
+    await fixture.host.setContextBudget(budget);
+    assert.ok(fixture.invocation().args.includes(flag), String(budget));
+  }
+  await assert.rejects(devHostFor({ mode: "native-tools", experimentalContextFiles: true }).host.setContextBudget("double"), /Invalid context budget/);
+  const web = devHostFor({ mode: "native-tools", experimentalContextFiles: true, contextBudget: "web" });
+  const result = await web.host.setContextTripleBudget(false);
+  assert.equal(result.budgetChanged, false);
+  assert.equal(web.invocation().args.some(arg => /context-budget/.test(arg)), false);
+});

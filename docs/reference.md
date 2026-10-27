@@ -353,7 +353,22 @@ Three limits serve different purposes:
 
 The source of truth is [the context policy](../src/models/chatgpt-web-context.ts). These are configured operational budgets. File upload acceptance, a native/API model specification, or a successful small prompt does not establish a larger usable browser context.
 
-Web entries use the standard policy below, with an optional triple budget on supported routes. Native Codex model rows retain their own metadata; no native model, tool, history or progress contract is replaced.
+Web entries use the web-safe budget by default, with the standard and triple budgets as explicit choices on supported routes. Native Codex model rows retain their own metadata; no native model, tool, history or progress contract is replaced.
+
+<a id="web-safe-context-budgets"></a>
+
+### Web-safe catalog budgets (default)
+
+The web-safe budget keeps the complete task within one browser message, so a new conversation, a resync or a subagent receives it in a single message, and Codex compacts before ChatGPT can drop earlier content from the model's view. It applies to automatic Sol/Pro routes; Luna and manual profiles keep the standard budget. Windows include the 8,192-token platform reserve. The values follow the measurements published by miuuyy/codex-chatgpt-web. In a 2026-10-27 DEV task, GPT-5.6 Sol High on a Pro account lost earlier content at about 116k tokens and could not recover a complete 157k-token resend, beyond this budget's compaction point.
+
+| Account and mode | Context window | Auto-compaction threshold |
+| --- | ---: | ---: |
+| Pro account, Instant/Medium/High/available Extra High | 111,193 tokens | 95,000 tokens |
+| Pro account, GPT-5.6 Sol Pro or GPT-6 Pro | 112,193 tokens | 95,000 tokens |
+| Plus account, Medium/High/available Extra High | 90,000 tokens | 80,000 tokens |
+| Plus account, Instant | 41,000 tokens | 32,000 tokens |
+
+Usable capacity is 95% of the window. Compaction is more frequent than with the standard budget and keeps fewer details; long tasks that need more retained history can select the standard or triple budget and accept that ChatGPT may lose earlier content.
 
 <a id="standard-context-budgets"></a>
 
@@ -394,13 +409,13 @@ Visible-text planning budgets are independent of the total window: without image
 
 ### Context as File and the selected context budget
 
-In **Runtime parameters → Context budget**, choose only **Standard budget** or **Triple budget**. Fast (Instant/low) and non-Fast (medium/high/xhigh/Pro) windows are fixed at 80k/272k for standard and 240k/816k for triple (1k = 1,000 tokens). Values are read-only; usable capacity (95%) and auto-compaction (90%) are derived automatically. Triple still requires Context as File and supported mode/account capabilities. Legacy custom windows normalize to the fixed values while preserving a valid standard/triple choice; reapply configuration and restart the corresponding Codex for a stale catalog. Restore defaults changes only the draft. Busy or queued tasks reject saves; idle saves synchronize runtime and catalog transactionally. Whether context becomes a file depends only on the browser message limit, not on the budget. Budgets do not guarantee actual web capacity or complete recall.
+In **Runtime parameters → Context budget**, choose **Web-safe budget** (default), **Standard budget** or **Triple budget**. The web-safe budget keeps the whole task within one browser message and compacts before ChatGPT can lose earlier content; its values follow the account (see [web-safe budgets](#web-safe-context-budgets)). Standard fixes Fast (Instant/low) and non-Fast (medium/high/xhigh/Pro) windows at the native Codex 80k/272k, and triple at 240k/816k (1k = 1,000 tokens). Values are read-only; for standard and triple, usable capacity (95%) and auto-compaction (90%) are derived automatically. Triple still requires Context as File and supported mode/account capabilities. Legacy custom windows normalize to the fixed values while preserving a valid standard/triple choice; reapply configuration and restart the corresponding Codex for a stale catalog. Restore defaults changes only the draft. Busy or queued tasks reject saves; idle saves synchronize runtime and catalog transactionally. Whether context becomes a file depends only on the browser message limit, not on the budget. Budgets do not guarantee actual web capacity or complete recall.
 
-CLI `setup` and `dev setup` select the mode with `--standard-context-budget` or `--context-triple-budget`. The retired `--fast-context-window` and `--standard-context-window` flags explicitly fail, including numeric and `default` arguments. Configuration, model catalogs and browser preflight all use fixed windows.
+CLI `setup` and `dev setup` select the budget with `--web-context-budget`, `--standard-context-budget` or `--context-triple-budget`. The retired `--fast-context-window` and `--standard-context-window` flags explicitly fail, including numeric and `default` arguments. Configuration, model catalogs and browser preflight all use fixed windows.
 
 With Context as File enabled, the complete serialized context stays inline while the whole prompt fits one browser message, under either budget: the measured composer and message limits that the browser checks before sending, and for compaction its JSON budget. ChatGPT reads an attached file through excerpt retrieval, so a file can leave the model without parts of the task. A complete context beyond one message is sent as up to six messages in one conversation: earlier parts carry the oldest whole records in order and are only acknowledged in the low-effort mode, and the final message carries the newest records, all attachments and the bridge protocol in the selected model and effort. Records are never split, reordered or dropped. Each part is verified before Send; a rejected or unconfirmed part stops the round before the task message without resending. MCP Bridge attaches its connector to every message and does not stage. Only a context that needs more than six messages, or has one record larger than a message, becomes one integrity-checked TXT attachment; nothing below 32 KiB (32768 UTF-8 bytes) is attached. Size includes JSON escapes, roles, tools and results, not just the latest user text. Every owned attachment must finish processing before Send; failures stop submission without falling back to the full inline prompt. The threshold changes transport only, leaving the selected window and compaction threshold unchanged.
 
-File transport and budget record contextPreferenceSources.files/budget separately. Only explicit user choices survive; other sources use files on plus standard budget, subject to mode support. Routine synchronization does not mark user intent. Triple multiplies the fixed standard windows by three: Fast/non-Fast windows are 240000/816000, with 95% usable and 90% compaction. Disabling files clears triple and its provenance. Manual mode and Luna do not support file transport.
+File transport and budget record contextPreferenceSources.files/budget separately. Only explicit user choices survive; other sources use files on plus the web-safe budget, subject to mode support. A choice saved before the web-safe budget existed (standard or triple) is kept. Routine synchronization does not mark user intent. Triple multiplies the fixed standard windows by three: Fast/non-Fast windows are 240000/816000, with 95% usable and 90% compaction. Disabling files returns triple to the web-safe budget and clears its provenance. Manual mode and Luna do not support file transport.
 
 <a id="luna-continuity"></a>
 
@@ -535,7 +550,7 @@ The installed executable is `web2harness`. From a source checkout, replace it wi
 | `--saved-chats` / `--temporary-chats` | Set `useSavedChats`. |
 | `--fresh-conversation` / `--retained-conversation` | Set automatic conversation reuse. |
 | `--context-files` / `--no-context-files` | Set Context as File transport. |
-| `--context-triple-budget` / `--standard-context-budget` | Select triple or standard budget; triple requires file transport. |
+| `--web-context-budget` / `--standard-context-budget` / `--context-triple-budget` | Select the web-safe (default), standard or triple budget; triple requires file transport. |
 | `--skill-attachments` / `--inline-skills` | Set selected-skill attachment transport. |
 | `--zero-risk-pro` / `--zero-risk-default` | Add or remove the Pro-specific manual entry; only configurable in manual mode. |
 | `--auto-approve-tool-calls` | Enable browser Allow once clicks. |

@@ -10,10 +10,18 @@ export async function runRuntimeParametersSmoke({ context, origin, out, check, e
   const select = name => page.getByLabel(name, { exact: true });
   const save = () => page.getByRole('button', { name: '保存设置', exact: true });
   const budget = name => select(name).textContent();
-  check('Context windows are fixed read-only outputs',
-    await budget('Fast 上下文窗口') === '80' && await budget('非Fast上下文窗口') === '272'
+  const compaction = name => select(`${name} 自动压缩`).textContent();
+  // The fixture account is Pro: the web-safe default publishes 111.2k windows compacting at 95k.
+  check('Web-safe budget is the default with read-only Pro values',
+    await page.getByRole('radio',{name:'网页安全预算（推荐）',exact:true}).isChecked()
+    && await budget('Fast 上下文窗口') === '111.2' && await budget('非Fast上下文窗口') === '111.2'
+    && await compaction('Fast 上下文窗口') === '95' && await compaction('非Fast上下文窗口') === '95'
     && await page.locator('.context-budget-settings input').count() === 0
-    && (await page.locator('.context-budget-notes').innerText()).includes('95%')
+    && (await page.locator('.context-budget-notes').innerText()).includes('网页安全预算'));
+  await page.locator('.context-budget-settings').screenshot({path:out+'/budget-web-zh.png'});
+  await page.getByRole('radio',{name:'标准预算',exact:true}).click();
+  check('Standard preview uses the native 80k and 272k windows with 90% compaction', await budget('Fast 上下文窗口') === '80'
+    && await budget('非Fast上下文窗口') === '272' && await compaction('非Fast上下文窗口') === '244.8'
     && (await page.locator('.context-budget-notes').innerText()).includes('90%'));
   await page.locator('.context-budget-settings').screenshot({path:out+'/budget-zh.png'});
   await page.evaluate(() => window.__fixture.patch({experimentalContextFiles:true}));
@@ -27,10 +35,10 @@ export async function runRuntimeParametersSmoke({ context, origin, out, check, e
   await save().click();await page.getByText('已保存。请重启对应 Codex，使上下文容量和压缩阈值生效。',{exact:true}).waitFor();
   check('Budget saves send only the mode and retain fixed windows', await page.evaluate(() => {
     const call=window.__fixture.calls.filter(c=>c[0]==='setContextBudget').at(-1);
-    return call.length===2 && call[1]===true && window.__fixture.state.contextWindows.fast===80000 && window.__fixture.state.contextWindows.standard===272000;
+    return call.length===2 && call[1]==='triple' && window.__fixture.state.contextWindows.fast===80000 && window.__fixture.state.contextWindows.standard===272000;
   }));
-  await page.getByRole('radio',{name:'标准预算',exact:true}).click();
-  check('Standard selection restores 80k and 272k preview', await budget('Fast 上下文窗口') === '80' && await budget('非Fast上下文窗口') === '272');
+  await page.getByRole('radio',{name:'网页安全预算（推荐）',exact:true}).click();
+  check('Web-safe selection restores the 111.2k preview', await budget('非Fast上下文窗口') === '111.2');
   await save().click();await page.getByText('已保存。请重启对应 Codex，使上下文容量和压缩阈值生效。',{exact:true}).waitFor();
   check('Current execution defaults remain visible', await select('标签页保留数量').inputValue() === '5'
     && await select('空闲标签保留时间').inputValue() === '30' && await select('网页无进展超时').inputValue() === '5'

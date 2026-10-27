@@ -353,7 +353,22 @@ Luna 使用上方目录表中的 Ordinary／Think 映射，不使用 Sol 的五�
 
 权威实现位于[上下文策略](../src/models/chatgpt-web-context.ts)。这些数值是运行预算配置，文件上传成功、原生／API 模型规格或较小提示成功，都不能证明浏览器能够使用更大的上下文。
 
-Web条目使用下述标准预算，支持的路由可选三倍预算。Codex原生模型条目保留自身元数据；原生模型、工具、历史和过程进度协议不被替换。
+Web条目默认使用网页安全预算，支持的路由可明确选择标准或三倍预算。Codex原生模型条目保留自身元数据；原生模型、工具、历史和过程进度协议不被替换。
+
+<a id="web-safe-context-budgets"></a>
+
+### 网页安全目录预算（默认）
+
+网页安全预算让完整任务始终放得进一条浏览器消息：新对话、重同步或子代理都能用一条消息收到完整上下文，Codex 也会在 ChatGPT 让模型看不到较早内容之前压缩。它适用于自动 Sol/Pro 路由；Luna 和手动档位仍使用标准预算。窗口包含8,192 token平台预留。数值采用 miuuyy/codex-chatgpt-web 公布的实测结果。2026-10-27 的 DEV 任务中，Pro 账户的 GPT-5.6 Sol High 在约116k token时丢失较早内容，约157k token的完整重发也无法恢复，均超过本预算的压缩点。
+
+| 账户与模式 | 上下文窗口 | 自动压缩阈值 |
+| --- | ---: | ---: |
+| Pro 账户，Instant／Medium／High／可用的 Extra High | 111,193 tokens | 95,000 tokens |
+| Pro 账户，GPT-5.6 Sol Pro 或 GPT-6 Pro | 112,193 tokens | 95,000 tokens |
+| Plus 账户，Medium／High／可用的 Extra High | 90,000 tokens | 80,000 tokens |
+| Plus 账户，Instant | 41,000 tokens | 32,000 tokens |
+
+可用容量为窗口的95%。与标准预算相比压缩更频繁、保留的细节更少；需要保留更长历史的任务可选择标准或三倍预算，但须接受 ChatGPT 可能看不到较早的内容。
 
 <a id="standard-context-budgets"></a>
 
@@ -394,13 +409,13 @@ Sol/Pro的单次可见文本规划预算独立于总上下文：无图片时，�
 
 ### Context as File 与分组上下文预算
 
-在 **运行参数 → 上下文预算** 中只选择**标准预算**或**三倍预算**。Fast（Instant/low）与非Fast（medium/high/xhigh/Pro）的标准窗口固定为80k/272k，三倍固定为240k/816k（1k = 1,000 tokens），数值只读。95%可用容量和90%自动压缩阈值自动派生，不可编辑。三倍仍须开启上下文文件传输并符合模式及账户能力。旧自定义窗口统一归一到固定值，保留有效的标准/三倍选择；旧目录需要重新应用配置并重启对应 Codex。恢复默认只改草稿；任务忙碌或排队时拒绝保存，空闲保存通过配置事务同步运行时和目录。上下文是否作为文件发送只取决于单条浏览器消息上限，与预算无关；预算不保证实际网页容量或完整召回。
+在 **运行参数 → 上下文预算** 中选择**网页安全预算**（默认）、**标准预算**或**三倍预算**。网页安全预算让整个任务始终放得进一条浏览器消息，并在 ChatGPT 看不到较早内容之前压缩；数值按账户类型确定（见[网页安全预算](#web-safe-context-budgets)）。标准预算把Fast（Instant/low）与非Fast（medium/high/xhigh/Pro）窗口固定为 Codex 原生的80k/272k，三倍固定为240k/816k（1k = 1,000 tokens），数值只读。标准与三倍的95%可用容量和90%自动压缩阈值自动派生，不可编辑。三倍仍须开启上下文文件传输并符合模式及账户能力。旧自定义窗口统一归一到固定值，保留有效的标准/三倍选择；旧目录需要重新应用配置并重启对应 Codex。恢复默认只改草稿；任务忙碌或排队时拒绝保存，空闲保存通过配置事务同步运行时和目录。上下文是否作为文件发送只取决于单条浏览器消息上限，与预算无关；预算不保证实际网页容量或完整召回。
 
-CLI 的 `setup` 与 `dev setup` 通过 `--standard-context-budget` 或 `--context-triple-budget` 选择模式。已停用的 `--fast-context-window` 和 `--standard-context-window` 参数会明确报错，包括数值和 `default` 输入。配置、模型目录与浏览器预检统一采用固定窗口。
+CLI 的 `setup` 与 `dev setup` 通过 `--web-context-budget`、`--standard-context-budget` 或 `--context-triple-budget` 选择预算。已停用的 `--fast-context-window` 和 `--standard-context-window` 参数会明确报错，包括数值和 `default` 输入。配置、模型目录与浏览器预检统一采用固定窗口。
 
 开启上下文文件传输后，无论标准预算还是三倍预算，只要整条提示词放得进一条浏览器消息，完整序列化上下文就内联发送，即不超过浏览器发送前检查的实测输入框与单条消息上限，压缩请求还须在其JSON预算内。ChatGPT通过分段检索读取附件，文件可能让模型读不到部分任务内容。超出一条消息的完整上下文在同一对话中分最多六条消息发送：前几条按顺序承载最早的完整记录，只用低档位模式回复确认；最后一条承载最新记录、全部附件和桥接协议，使用所选模型与档位。记录不会被拆分、重排或丢弃。每条发送前都经过校验；任一前置消息被拒绝或未确认时，本轮在任务消息之前停止，不会重发。MCP Bridge 每条消息都附带连接器，不分段发送。只有需要超过六条消息、或单条记录大于一条消息的上下文，才作为一个带完整性校验的TXT附件发送；32 KiB（32768个UTF-8字节）以下的内容不会作为附件发送。大小包含JSON转义、角色、工具和结果，并非只计算最新用户正文。发送前须确认全部本回合附件处理完成；失败会停止发送，不回退为全文输入。上传阈值只改变传输方式，所选窗口及压缩阈值不变。
 
-文件与预算分别记录contextPreferenceSources.files/budget；仅保留明确user选择，否则采用文件开启＋标准预算（受模式支持限制）。用户操作才记录user，普通同步不修改来源。三倍将固定标准窗口乘三：Fast/非Fast为240000/816000，可用与压缩仍为95%/90%；关闭文件则清除三倍及其来源。手动模式和Luna不支持文件传输。
+文件与预算分别记录contextPreferenceSources.files/budget；仅保留明确user选择，否则采用文件开启＋网页安全预算（受模式支持限制）；网页安全预算推出前保存的标准或三倍选择保持不变。用户操作才记录user，普通同步不修改来源。三倍将固定标准窗口乘三：Fast/非Fast为240000/816000，可用与压缩仍为95%/90%；关闭文件则三倍回到网页安全预算并清除来源。手动模式和Luna不支持文件传输。
 
 <a id="luna-continuity"></a>
 
@@ -535,7 +550,7 @@ DEV 拒绝与生产数据目录重叠，使用独立浏览器登录及 Codex 主
 | `--saved-chats` / `--temporary-chats` | 设置 `useSavedChats`。 |
 | `--fresh-conversation` / `--retained-conversation` | 设置自动交互的会话复用。 |
 | `--context-files` / `--no-context-files` | 设置 Context as File 传输。 |
-| `--context-triple-budget` / `--standard-context-budget` | 选择三倍或标准预算，三倍须先开启文件传输。 |
+| `--web-context-budget` / `--standard-context-budget` / `--context-triple-budget` | 选择网页安全（默认）、标准或三倍预算，三倍须先开启文件传输。 |
 | `--skill-attachments` / `--inline-skills` | 设置所选 skill 的附件传输。 |
 | `--zero-risk-pro` / `--zero-risk-default` | 添加或移除Pro专用手动模型条目；仅能在手动模式中配置。 |
 | `--auto-approve-tool-calls` | 启用浏览器 Allow once 自动点击。 |

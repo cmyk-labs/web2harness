@@ -122,3 +122,19 @@ test("mode capabilities and context-file dependencies still constrain saved pref
   await assert.rejects(f.controller.preference("experimentalSkillAttachments", true), /Zero Risk/);
   await f.controller.preference("useSavedChats", true);
 });
+
+test("the context budget is a three-way pending preference applied after file transport", async t => {
+  const f = fixture(t, "active");
+  await assert.rejects(f.controller.preference("contextBudget", "double"), /Invalid preference/);
+  await assert.rejects(f.controller.preference("contextBudget", true), /Invalid preference/);
+  await f.controller.preference("contextBudget", "triple");
+  await f.controller.preference("experimentalContextFiles", false);
+  // Turning file transport off returns a pending triple budget to the web-safe default.
+  assert.equal(settingsForEditing(f.stateStore.read()).contextBudget, "web");
+  await assert.rejects(f.controller.preference("contextBudget", "triple"), /Enable Context as File/);
+  await f.controller.preference("contextBudget", "standard");
+  f.activate(); await f.controller.apply();
+  assert.deepEqual(f.effects.map(([key]) => key), ["experimentalContextFiles", "experimentalContextTripleBudget", "contextBudget"]);
+  assert.equal(f.stateStore.read().contextBudget, "standard");
+  assert.deepEqual(f.stateStore.read().pendingSettings, {});
+});

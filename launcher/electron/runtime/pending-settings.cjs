@@ -1,6 +1,7 @@
 const { PREFERENCE_KEYS, settingsForEditing, validatePendingSettings } = require("../../shared/pending-settings.cjs");
 const { validateRequestScheduling } = require("../../shared/request-scheduler.cjs");
 const { validateRuntimeParameters, runtimeParameterSourcesForSave } = require("../../shared/runtime-parameters.cjs");
+const budgetOptions = require("../../shared/context-budget-options.json");
 
 // Serialize saves and explicit application; keep pending values out of runtime state.
 function createPendingSettings({ stateStore, license, ready, assertIdle, publish, applyPreference, applyQueue }) {
@@ -17,12 +18,14 @@ function createPendingSettings({ stateStore, license, ready, assertIdle, publish
     catch { return true; }
   }
   function validatePreference(key, value) {
-    if (!PREFERENCE_KEYS.includes(key) || typeof value !== "boolean") throw new Error("Invalid preference");
+    if (key === "contextBudget" ? !budgetOptions.budgets.includes(value) : !PREFERENCE_KEYS.includes(key) || typeof value !== "boolean") {
+      throw new Error("Invalid preference");
+    }
     const state = settingsForEditing(stateStore.read());
     if (state.browserInteractionMode === "manual" && key !== "useSavedChats") {
       throw new Error("This preference is unavailable in Zero Risk mode / 手动模式不支持此设置");
     }
-    if (key === "experimentalContextTripleBudget" && value && !state.experimentalContextFiles) {
+    if (((key === "experimentalContextTripleBudget" && value) || (key === "contextBudget" && value === "triple")) && !state.experimentalContextFiles) {
       throw new Error("Enable Context as File before triple budget / 请先开启上下文文件");
     }
   }
@@ -36,7 +39,10 @@ function createPendingSettings({ stateStore, license, ready, assertIdle, publish
       validatePreference(key, value);
       if (!await defer()) { await license.assertActive(); return applyPreference(key, value); }
       const pendingSettings = { ...stateStore.read().pendingSettings, [key]: value };
-      if (key === "experimentalContextFiles" && !value) pendingSettings.experimentalContextTripleBudget = false;
+      if (key === "experimentalContextFiles" && !value) {
+        pendingSettings.experimentalContextTripleBudget = false;
+        if (pendingSettings.contextBudget === "triple") pendingSettings.contextBudget = budgetOptions.defaultBudget;
+      }
       return update({ pendingSettings: validatePendingSettings(pendingSettings) });
     }),
     queue: (value, expectedRevision, parameters, edits) => serialize(async () => {
@@ -59,7 +65,8 @@ function createPendingSettings({ stateStore, license, ready, assertIdle, publish
       await license.assertActive();
       if (!ready()) throw new Error("Initialize the connection before applying saved settings / 请先完成连接配置");
       assertIdle();
-      for (const key of PREFERENCE_KEYS) {
+      // The budget follows file transport, which a triple budget requires.
+      for (const key of [...PREFERENCE_KEYS, "contextBudget"]) {
         const pending = stateStore.read().pendingSettings ?? {};
         if (!Object.hasOwn(pending, key)) continue;
         validatePreference(key, pending[key]);

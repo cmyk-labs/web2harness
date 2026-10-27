@@ -10,7 +10,7 @@ test('workspace status exposes only approved capability fields and checks runtim
  const result=workspaceStatus(host);
  assert.equal(result.capabilities.solAvailable,true);assert.equal(result.capabilities.proAvailable,true);
  assert.equal(result.runtimeStatus,'ready');assert.equal(JSON.stringify(result).includes('never expose'),false);
- assert.deepEqual(Object.keys(result.capabilities).sort(),['browserInteractionMode','experimentalContextFiles','experimentalContextTripleBudget','extraHighAvailable','proAvailable','solAvailable','zeroRiskProEnabled']);
+ assert.deepEqual(Object.keys(result.capabilities).sort(),['browserInteractionMode','contextBudget','experimentalContextFiles','experimentalContextTripleBudget','extraHighAvailable','proAvailable','solAvailable','zeroRiskProEnabled']);
  host.supervisor.readState=()=>({ownerPid:process.pid+1,status:'ready'});assert.equal(workspaceStatus(host).runtimeStatus,'unknown');
  host.supervisor.readState=()=>{throw Error('unreadable')};assert.equal(workspaceStatus(host).runtimeStatus,'unknown');
  host.runtimeConfigSnapshot=()=>({configured:false});host.browserInteractionMode=()=> 'automatic';assert.equal(workspaceStatus(host).capabilities,null);

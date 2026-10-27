@@ -839,6 +839,7 @@ function registerIpc({ logger, stateStore }) {
       experimentalContextFiles: true,
       contextPreferenceSources: { files: "default", budget: "default" },
       experimentalContextTripleBudget: false,
+      contextBudget: "web",
       experimentalSkillAttachments: false,
       experimentalFreshConversationPerTurn: false,
       useSavedChats: false,
@@ -876,6 +877,7 @@ function registerIpc({ logger, stateStore }) {
       coreSetupComplete: true,
       experimentalContextFiles: preferences?.experimentalContextFiles === true,
       experimentalContextTripleBudget: preferences?.experimentalContextTripleBudget === true,
+      contextBudget: preferences?.contextBudget ?? "web",
       contextPreferenceSources: preferences?.contextPreferenceSources,
       codexCatalogVerified: false,
       codexRestartRequired: true,
@@ -926,6 +928,7 @@ function registerIpc({ logger, stateStore }) {
       browserInteractionMode: interactionMode,
       experimentalContextFiles: runtimeHost.runtimeConfigSnapshot().config?.experimentalContextFiles === true,
       experimentalContextTripleBudget: runtimeHost.runtimeConfigSnapshot().config?.experimentalContextTripleBudget === true,
+      contextBudget: runtimeHost.runtimeConfigSnapshot().config?.contextBudget ?? "web",
       contextPreferenceSources: runtimeHost.runtimeConfigSnapshot().config?.contextPreferenceSources,
       ...(interactionMode === "manual" ? { experimentalSkillAttachments: false } : {}),
       zeroRiskProEnabled: runtimeHost.runtimeConfigSnapshot().config?.zeroRiskProEnabled === true,
@@ -968,6 +971,7 @@ function registerIpc({ logger, stateStore }) {
         contextPreferenceSources: result.contextPreferenceSources,
         experimentalContextFiles: result.experimentalContextFiles,
         experimentalContextTripleBudget: result.experimentalContextTripleBudget,
+        ...(result.contextBudget ? { contextBudget: result.contextBudget } : {}),
         ...(result.budgetChanged ? { codexCatalogVerified: false, codexRestartRequired: true } : {}),
       });
       send("launcher:state-changed", state);
@@ -978,17 +982,18 @@ function registerIpc({ logger, stateStore }) {
   handle("launcher:context-windows", () => {
     throw new Error("Context windows are fixed; select standard or triple budget / 上下文窗口为固定值，只能选择标准或三倍预算");
   });
-  preference("launcher:context-budget", "experimentalContextTripleBudget", async (_event, tripleBudget) => {
+  preference("launcher:context-budget", "contextBudget", async (_event, budget) => {
     await licenseController.assertActive();
     const queue = requestQueue?.snapshot();
     if (browserHost.activeTraceId || browserHost.currentOperation() || runtimeHost.currentOperation()
       || queue?.active || queue?.waiting) {
       throw new Error("Save context budgets when tasks are idle / 请等待执行与排队任务结束后保存上下文预算");
     }
-    const apply = () => runtimeHost.setContextBudget(tripleBudget);
+    const apply = () => runtimeHost.setContextBudget(budget);
     const result = requestQueue ? await requestQueue.whileIdle(apply) : await apply();
     const state = stateStore.update({ contextWindows: result.contextWindows, contextWindowSources: result.contextWindowSources,
       contextPreferenceSources: result.contextPreferenceSources, experimentalContextTripleBudget: result.experimentalContextTripleBudget,
+      contextBudget: result.contextBudget,
       ...(result.budgetChanged ? { codexCatalogVerified: false, codexRestartRequired: true } : {}) });
     send("launcher:state-changed", state);
     if (result.budgetChanged) startCatalogVerificationMonitor({ logger, stateStore });
@@ -1059,6 +1064,7 @@ function registerIpc({ logger, stateStore }) {
       browserInteractionMode: targetMode,
       experimentalContextFiles: preferences?.experimentalContextFiles === true,
       experimentalContextTripleBudget: preferences?.experimentalContextTripleBudget === true,
+      contextBudget: preferences?.contextBudget ?? "web",
       contextPreferenceSources: preferences?.contextPreferenceSources,
       ...(targetMode === "manual" ? { experimentalSkillAttachments: false } : {}),
       mcpRuntimeInstalled: mode === "mcp-bridge", mcpSetupComplete: false,
@@ -1099,6 +1105,7 @@ function registerIpc({ logger, stateStore }) {
       useSavedChats: runtimeHost.runtimeConfigSnapshot().config?.useSavedChats === true,
       experimentalContextFiles: runtimeHost.runtimeConfigSnapshot().config?.experimentalContextFiles === true,
       experimentalContextTripleBudget: runtimeHost.runtimeConfigSnapshot().config?.experimentalContextTripleBudget === true,
+      contextBudget: runtimeHost.runtimeConfigSnapshot().config?.contextBudget ?? "web",
       contextPreferenceSources: runtimeHost.runtimeConfigSnapshot().config?.contextPreferenceSources,
       ...(mode === "manual" ? { experimentalSkillAttachments: false } : {}),
       ...(result.configured ? {
@@ -1488,6 +1495,7 @@ async function start() {
       contextPreferenceSources: config?.contextPreferenceSources ?? { files: "default", budget: "default" },
       experimentalContextFiles: config?.experimentalContextFiles ?? true,
       experimentalContextTripleBudget: config?.experimentalContextTripleBudget === true,
+      contextBudget: config?.contextBudget ?? "web",
       experimentalSkillAttachments: config?.experimentalSkillAttachments === true,
       experimentalFreshConversationPerTurn: config?.experimentalFreshConversationPerTurn === true,
       useSavedChats: config?.useSavedChats === true,
@@ -1519,6 +1527,7 @@ async function start() {
         codexRestartRequired: true,
         experimentalContextFiles: runtimeHost.runtimeConfigSnapshot().config?.experimentalContextFiles === true,
         experimentalContextTripleBudget: runtimeHost.runtimeConfigSnapshot().config?.experimentalContextTripleBudget === true,
+        contextBudget: runtimeHost.runtimeConfigSnapshot().config?.contextBudget ?? "web",
         experimentalSkillAttachments: runtimeHost.runtimeConfigSnapshot().config?.experimentalSkillAttachments === true,
         experimentalFreshConversationPerTurn: runtimeHost.runtimeConfigSnapshot().config?.experimentalFreshConversationPerTurn === true,
         useSavedChats: runtimeHost.runtimeConfigSnapshot().config?.useSavedChats === true,
@@ -1545,6 +1554,7 @@ async function start() {
     if (configuredRuntime.configured) {
       const enabled = configuredRuntime.config?.experimentalContextFiles === true;
       const experimentalContextTripleBudget = enabled && configuredRuntime.config?.experimentalContextTripleBudget === true;
+      const contextBudget = configuredRuntime.config?.contextBudget ?? "web";
       const experimentalSkillAttachments = configuredRuntime.config?.experimentalSkillAttachments === true;
       const experimentalFreshConversationPerTurn = configuredRuntime.config?.experimentalFreshConversationPerTurn === true;
       const useSavedChats = configuredRuntime.config?.useSavedChats === true;
@@ -1558,10 +1568,11 @@ async function start() {
         || saved.useSavedChats !== useSavedChats
         || saved.experimentalContextFiles !== enabled
         || saved.experimentalContextTripleBudget !== experimentalContextTripleBudget
+        || saved.contextBudget !== contextBudget
         || saved.zeroRiskProEnabled !== zeroRiskProEnabled) {
         const state = stateStore.update({ contextPreferenceSources: configuredRuntime.config?.contextPreferenceSources,
           contextWindows: configuredRuntime.config?.contextWindows, contextWindowSources: configuredRuntime.config?.contextWindowSources,
-          experimentalContextFiles: enabled, experimentalContextTripleBudget, experimentalSkillAttachments, experimentalFreshConversationPerTurn, useSavedChats, zeroRiskProEnabled });
+          experimentalContextFiles: enabled, experimentalContextTripleBudget, contextBudget, experimentalSkillAttachments, experimentalFreshConversationPerTurn, useSavedChats, zeroRiskProEnabled });
         send("launcher:state-changed", state);
       }
     }
@@ -1581,6 +1592,7 @@ async function start() {
         contextWindowSources: config.contextWindowSources,
         experimentalContextFiles: config.experimentalContextFiles === true,
         experimentalContextTripleBudget: config.experimentalContextTripleBudget === true,
+        contextBudget: config.contextBudget ?? "web",
         experimentalSkillAttachments: config.experimentalSkillAttachments === true,
         experimentalFreshConversationPerTurn: config.experimentalFreshConversationPerTurn === true,
         useSavedChats: config.useSavedChats === true,

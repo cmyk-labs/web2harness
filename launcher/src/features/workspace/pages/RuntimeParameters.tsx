@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../../components/Buttons";
 import { useLicense } from "../../licensing/LicenseContext";
-import type { LauncherState, RequestSchedulingSettings, RequestQueueStatus } from "../../../types";
+import type { ContextBudget, LauncherState, RequestSchedulingSettings, RequestQueueStatus } from "../../../types";
 import type { RuntimeParameters as ExecutionParameters, RuntimeParameterEdits } from "../../../../shared/runtime-parameters.cjs";
 import parameterOptions from "../../../../shared/runtime-parameter-options.json";
 import budgetOptions from "../../../../shared/context-budget-options.json";
+import { contextBudgetValues, isContextBudget, webContextBudgetValues } from "../../../../shared/context-budget-values";
 import { PageIntro, Row, Section, Segment } from "../controls";
 import { workspaceBusy } from "../status";
 import { translate } from "../labels";
@@ -14,12 +15,12 @@ import { settingsForEditing } from "../settings";
 import { PendingSettings } from "../PendingSettings";
 import { usePageNavigationGuard } from "../../shell/PageNavigationGuard";
 
-type Draft = RequestSchedulingSettings & { runtimeParameters: ExecutionParameters; tripleBudget: boolean };
-const defaults: Draft = { ...parameterOptions.requestScheduling.defaults, runtimeParameters: parameterOptions.defaults, tripleBudget: false };
+type Draft = RequestSchedulingSettings & { runtimeParameters: ExecutionParameters; budget: ContextBudget };
+const defaults: Draft = { ...parameterOptions.requestScheduling.defaults, runtimeParameters: parameterOptions.defaults, budget: "web" };
 function stateDraft(raw: LauncherState): Draft {
   const state = settingsForEditing(raw);
   return { ...(state.requestScheduling ?? defaults), runtimeParameters: state.runtimeParameters ?? parameterOptions.defaults,
-    tripleBudget: state.experimentalContextTripleBudget };
+    budget: state.contextBudget ?? "web" };
 }
 function validParameters(value: ExecutionParameters) {
   return Object.entries(parameterOptions.choices).every(([key, choices]) => choices.includes(value[key as keyof ExecutionParameters]));
@@ -33,15 +34,17 @@ function loadDraft(settings: Draft, revision: number) {
         && parameterOptions.requestScheduling.queueTimeoutChoices.includes(item.queueTimeoutMinutes)
         && (item.minSendIntervalSeconds === null || typeof item.minSendIntervalSeconds === "number")
         && validParameters(item.runtimeParameters ?? parameterOptions.defaults)
+        && (item.budget === undefined || isContextBudget(item.budget))
         && (item.tripleBudget === undefined || typeof item.tripleBudget === "boolean"))
       && (saved.parameterEdits === undefined || (saved.parameterEdits && typeof saved.parameterEdits === "object"
         && !Array.isArray(saved.parameterEdits) && Object.entries(saved.parameterEdits).every(([key, source]) =>
           Object.hasOwn(parameterOptions.defaults, key) && (source === "default" || source === "user"))))) {
       // Drop retired custom windows from old drafts while keeping unsaved mode/settings.
-      const restore = (item: Draft): Draft => ({ maxConcurrent: item.maxConcurrent,
+      const restore = (item: Draft & { tripleBudget?: boolean }): Draft => ({ maxConcurrent: item.maxConcurrent,
         queueTimeoutMinutes: item.queueTimeoutMinutes, minSendIntervalSeconds: item.minSendIntervalSeconds ?? NaN,
         runtimeParameters: item.runtimeParameters ?? settings.runtimeParameters,
-        tripleBudget: item.tripleBudget ?? settings.tripleBudget });
+        // Drafts saved before the web-safe budget carry only the triple flag.
+        budget: item.budget ?? (item.tripleBudget === true ? "triple" : settings.budget) });
       return { revision: saved.revision,
         parameterEdits: saved.parameterEdits ?? {},
         baseline: restore(saved.baseline), draft: restore(saved.draft) } as {
@@ -72,7 +75,7 @@ export function RuntimeParameters(p: WorkspaceProps) {
     });
     return () => { disposed = true; };
   }, [api]);
-  const budgetChanged = draft.tripleBudget !== baseline.settings.tripleBudget;
+  const budgetChanged = draft.budget !== baseline.settings.budget;
   const contextBusy = licensed && snapshot.state.coreSetupComplete === true && snapshot.startup.status === "ready"
     && !Object.keys(snapshot.state.pendingSettings ?? {}).length && workspaceBusy(browser, operation);
   const changed = JSON.stringify(draft) !== JSON.stringify(baseline.settings) || Object.keys(parameterEdits).length > 0 || budgetChanged;
@@ -84,28 +87,28 @@ export function RuntimeParameters(p: WorkspaceProps) {
   }, [draft, baseline, changed, parameterEdits]);
   useEffect(() => {
     if (!changed && !working && (baseline.revision !== snapshot.state.requestSchedulingRevision
-      || baseline.settings.tripleBudget !== settings.experimentalContextTripleBudget)) {
+      || baseline.settings.budget !== settings.contextBudget)) {
       setDraft(stateDraft(snapshot.state));
       setBaseline({ settings: stateDraft(snapshot.state), revision: snapshot.state.requestSchedulingRevision });
     }
   }, [changed, working, baseline.revision, snapshot.state]);
   const valid = Number.isInteger(draft.minSendIntervalSeconds) && draft.minSendIntervalSeconds >= 1 && draft.minSendIntervalSeconds <= 60 && validParameters(draft.runtimeParameters)
-    && typeof draft.tripleBudget === "boolean";
+    && isContextBudget(draft.budget);
   async function save() {
     if (saving.current || !changed || !valid || (budgetChanged && contextBusy)) return false;
     saving.current = true;
     setWorking(true); setFeedback(""); setFailed(false);
     try {
-      const { runtimeParameters, tripleBudget, ...scheduling } = draft;
+      const { runtimeParameters, budget, ...scheduling } = draft;
       if (budgetChanged && (baseline.revision !== snapshot.state.requestSchedulingRevision
-        || baseline.settings.tripleBudget !== settings.experimentalContextTripleBudget)) {
+        || baseline.settings.budget !== settings.contextBudget)) {
         throw new Error(t("设置已在其他位置修改，请放弃草稿后重新编辑。", "Settings changed elsewhere. Discard the draft and edit again."));
       }
       if (budgetChanged) {
-        const state = await api.setContextBudget(tripleBudget);
+        const state = await api.setContextBudget(budget);
         updateState(state);
         // Preserve successful budget persistence if the subsequent scheduling save fails.
-        setBaseline(value => ({ ...value, settings: { ...value.settings, tripleBudget: settingsForEditing(state).experimentalContextTripleBudget } }));
+        setBaseline(value => ({ ...value, settings: { ...value.settings, budget: settingsForEditing(state).contextBudget } }));
       }
       const result = await api.saveQueueSettings(scheduling, baseline.revision, runtimeParameters, parameterEdits);
       updateState(result.state);
@@ -142,18 +145,30 @@ export function RuntimeParameters(p: WorkspaceProps) {
       </select>
     </Row>
   );
+  // Web-safe windows depend on the account; an unknown account shows the Plus values.
+  const proAccount = p.status?.capabilities?.proAvailable === true;
   const contextWindow = (key: keyof typeof budgetOptions.defaults, title: string, description: string) => {
-    const value = budgetOptions.defaults[key] * (draft.tripleBudget ? budgetOptions.tripleMultiplier : 1);
+    const values = draft.budget === "web" ? webContextBudgetValues(key, proAccount)
+      : contextBudgetValues(budgetOptions.defaults[key], draft.budget === "triple");
+    const number = (label: string, tokens: number) => <td>
+      <div className="context-window-number">
+        <output aria-label={label} aria-describedby="context-budget-unit">{Math.round(tokens / 100) / 10}</output>
+        <span>k tokens</span>
+      </div>
+    </td>;
     return <tr>
       <th scope="row">{title}<p>{description}</p></th>
-      <td>
-        <div className="context-window-number">
-          <output aria-label={title} aria-describedby="context-budget-unit">{value / 1000}</output>
-          <span>k tokens</span>
-        </div>
-      </td>
+      {number(title, values.contextWindow)}
+      {number(`${title} ${t("自动压缩", "auto-compaction")}`, values.autoCompactTokenLimit)}
     </tr>;
   };
+  const budgetChoices: { value: ContextBudget; label: string }[] = [
+    { value: "web", label: t("网页安全预算（推荐）", "Web-safe budget (recommended)") },
+    { value: "standard", label: t("标准预算", "Standard budget") },
+    // The triple budget requires Context as File.
+    ...(settings.experimentalContextFiles || draft.budget === "triple"
+      ? [{ value: "triple" as const, label: t("三倍预算（实验性）", "Triple budget (experimental)") }] : []),
+  ];
   return <>
     <PageIntro title={t("运行参数", "Runtime parameters")} subtitle={t("设置所有会话共享的运行参数。", "Configure runtime parameters shared by all sessions.")} />
     <PendingSettings p={p} disabled={working || changed} />
@@ -189,16 +204,17 @@ export function RuntimeParameters(p: WorkspaceProps) {
       <div className="context-budget-settings">
         <Section title={t("上下文预算", "Context budget")} />
         <div className="context-budget-mode">
-          <Segment label={t("上下文预算", "Context budget")} value={draft.tripleBudget}
-            disabled={working || !settings.experimentalContextFiles || snapshot.state.browserInteractionMode === "manual"}
-            options={[{ value: false, label: t("标准预算", "Standard budget") }, { value: true, label: t("三倍预算（实验性）", "Triple budget (experimental)") }]}
-            onChange={value => setDraft({ ...draft, tripleBudget: value })} />
+          <Segment label={t("上下文预算", "Context budget")} value={draft.budget}
+            disabled={working || snapshot.state.browserInteractionMode === "manual"}
+            options={budgetChoices}
+            onChange={value => setDraft({ ...draft, budget: value })} />
         </div>
         <table className="context-budget-table" aria-label={t("上下文窗口设置", "Context window settings")}>
-          <colgroup><col /><col /></colgroup>
+          <colgroup><col /><col /><col /></colgroup>
           <thead><tr>
             <th scope="col">{t("类型", "Type")}</th>
-            <th scope="col">{draft.tripleBudget ? t("三倍上下文窗口", "Triple context window") : t("标准上下文窗口", "Standard context window")}</th>
+            <th scope="col">{t("上下文窗口", "Context window")}</th>
+            <th scope="col">{t("自动压缩阈值", "Auto-compaction")}</th>
           </tr></thead>
           <tbody>
             {contextWindow("fast", t("Fast 上下文窗口", "Fast context window"), "Instant / low")}
@@ -207,7 +223,14 @@ export function RuntimeParameters(p: WorkspaceProps) {
         </table>
         <div className="context-budget-notes muted">
           <p id="context-budget-unit">1k = 1,000 tokens</p>
-          <p>{t("可用容量：95%；自动压缩阈值：90%。三倍预算按标准窗口×3计算。", "Usable capacity: 95%; auto-compaction threshold: 90%. Triple budget uses the standard window ×3.")}</p>
+          <p>{draft.budget === "web"
+            ? t("网页安全预算让整个任务始终放得进一条网页消息，并在 ChatGPT 看不到较早内容之前压缩。数值按账户类型确定：Pro 账户窗口 111.2k、95k 时压缩；Plus 账户中/高/极高 90k（80k 压缩），Instant 41k（32k 压缩）。",
+              "The web-safe budget keeps the whole task within one browser message and compacts before ChatGPT can lose earlier content. Values follow the account: Pro uses a 111.2k window compacting at 95k; Plus uses 90k compacting at 80k for Medium/High/Extra High and 41k compacting at 32k for Instant.")
+            : draft.budget === "standard"
+              ? t("标准预算使用 Codex 原生窗口；可用容量 95%，90% 时自动压缩。超过一条网页消息时上下文分段或作为文件发送，ChatGPT 可能看不到较早的内容。",
+                "The standard budget uses the native Codex window; usable capacity is 95% and compaction starts at 90%. Context beyond one browser message is staged or attached as a file, and ChatGPT may lose earlier content.")
+              : t("三倍预算按标准窗口×3计算，需开启上下文文件传输。ChatGPT 可能看不到较早的内容。",
+                "The triple budget uses the standard window ×3 and requires Context as File. ChatGPT may lose earlier content.")}</p>
           <p>{t("应用上下文预算需要任务空闲；生效后请重启对应 Codex。", "Apply context budgets while tasks are idle, then restart the corresponding Codex.")}</p>
         </div>
       </div>

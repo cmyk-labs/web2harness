@@ -1,5 +1,6 @@
 const { validateRequestScheduling } = require("./request-scheduler.cjs");
 const { validateRuntimeParameters, runtimeParameterSourcesForSave } = require("./runtime-parameters.cjs");
+const budgetOptions = require("./context-budget-options.json");
 
 const PREFERENCE_KEYS = Object.freeze([
   "experimentalContextFiles", "experimentalContextTripleBudget", "experimentalSkillAttachments",
@@ -7,12 +8,16 @@ const PREFERENCE_KEYS = Object.freeze([
 ]);
 function validatePendingSettings(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid saved settings");
-  const allowed = [...PREFERENCE_KEYS, "requestScheduling", "runtimeParameters", "runtimeParameterSources"];
+  const allowed = [...PREFERENCE_KEYS, "contextBudget", "requestScheduling", "runtimeParameters", "runtimeParameterSources"];
   if (Object.keys(value).some(key => !allowed.includes(key))) throw new Error("Unknown saved setting");
   const result = {};
   for (const key of PREFERENCE_KEYS) if (Object.hasOwn(value, key)) {
     if (typeof value[key] !== "boolean") throw new Error(`Invalid saved setting: ${key}`);
     result[key] = value[key];
+  }
+  if (Object.hasOwn(value, "contextBudget")) {
+    if (!budgetOptions.budgets.includes(value.contextBudget)) throw new Error("Invalid saved setting: contextBudget");
+    result.contextBudget = value.contextBudget;
   }
   if (value.requestScheduling !== undefined) result.requestScheduling = validateRequestScheduling(value.requestScheduling);
   if (value.runtimeParameters !== undefined) {

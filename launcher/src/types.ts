@@ -3,6 +3,8 @@ import languages from "../electron/languages.json";
 import type { LimitsSnapshot } from "./features/limits/limits-types";
 import type { RequestSchedulingSettings, QueueSnapshot, QueueQuery, QueuePage } from "../shared/request-scheduler.cjs";
 import type { RuntimeParameters, RuntimeParameterSources, RuntimeParameterEdits } from "../shared/runtime-parameters.cjs";
+import type { ContextBudget } from "../shared/context-budget-values";
+export type { ContextBudget } from "../shared/context-budget-values";
 import type { BrowserSurfaceActiveRequest, BrowserSurfaceActiveResult } from "../shared/browser-surface-ipc.cjs";
 export type { RequestSchedulingSettings, QueueSnapshot, QueueQuery, QueuePage, QueueRecord } from "../shared/request-scheduler.cjs";
 export interface RequestQueueStatus {
@@ -46,6 +48,7 @@ export interface LauncherState {
   contextPreferenceSources?: { files: "default" | "user"; budget: "default" | "user" };
   experimentalContextFiles: boolean;
   experimentalContextTripleBudget: boolean;
+  contextBudget: ContextBudget;
   contextWindows?: import("../shared/context-budgets.cjs").ContextWindows;
   contextWindowSources?: import("../shared/context-budgets.cjs").ContextWindowSources;
   experimentalSkillAttachments: boolean;
@@ -302,7 +305,7 @@ export interface LauncherApi {
   setAutostart(enabled: boolean): Promise<{ state: LauncherState; supported: boolean; enabled: boolean }>;
   setContextFiles(enabled: boolean): Promise<LauncherState>;
   setContextTripleBudget(enabled: boolean): Promise<LauncherState>;
-  setContextBudget(tripleBudget: boolean): Promise<LauncherState>;
+  setContextBudget(budget: ContextBudget): Promise<LauncherState>;
   applyPendingSettings(): Promise<LauncherState>;
   setSkillAttachments(enabled: boolean): Promise<LauncherState>;
   setFreshConversationPerTurn(enabled: boolean): Promise<LauncherState>;

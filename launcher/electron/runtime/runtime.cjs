@@ -7,6 +7,9 @@ const { createInterface } = require("node:readline");
 const { createOperationStageWatchdog } = require("../../shared/operation-stages.cjs");
 const { migrateRuntimeConfig, needsRuntimeConfigMigration } = require("../../shared/config-migration.cjs");
 const { normalizeContextWindows } = require("../../shared/context-budgets.cjs");
+const CONTEXT_BUDGET_FLAGS = Object.freeze({
+  web: "--web-context-budget", standard: "--standard-context-budget", triple: "--context-triple-budget",
+});
 const {
   connectorNameForDevSetup,
   connectorNameForSetup,
@@ -989,12 +992,14 @@ class RuntimeHost {
     return this.setContextPreferences({ experimentalContextFiles: enabled === true });
   }
 
-  async setContextBudget(tripleBudget) {
+  async setContextBudget(requested) {
     if (this.currentOperation()) throw new Error(`Another launcher operation is active: ${this.currentOperation()}`);
     const current = this.runtimeConfigSnapshot();
     if (!current.configured) throw new Error("Initialize the runtime first / 请先初始化运行服务");
-    if (typeof tripleBudget !== "boolean") throw new Error("Invalid context budget / 上下文预算无效");
-    if (tripleBudget === true && (current.config.browserInteractionMode === "manual" || !current.config.experimentalContextFiles)) {
+    // Older callers pass the triple flag: true is triple and false the standard budget.
+    const budget = requested === true ? "triple" : requested === false ? "standard" : requested;
+    if (!CONTEXT_BUDGET_FLAGS[budget]) throw new Error("Invalid context budget / 上下文预算无效");
+    if (budget === "triple" && (current.config.browserInteractionMode === "manual" || !current.config.experimentalContextFiles)) {
       throw new Error("Enable Context as File before selecting triple budget / 请先开启上下文文件传输");
     }
     const development = this.launcherProfile === "development";
@@ -1002,7 +1007,7 @@ class RuntimeHost {
       setupModeFlag(current.mode), "--browser-host-descriptor", this.browserDescriptorPath,
       ...this.browserInteractionArgs(), "--acknowledge-unofficial",
       ...(development ? [] : ["--replace-codex-route", "--restart-service"]),
-      tripleBudget ? "--context-triple-budget" : "--standard-context-budget",
+      CONTEXT_BUDGET_FLAGS[budget],
     ];
     if (current.config.autoApproveToolCalls === true) args.push("--auto-approve-tool-calls");
     const options = { message: "Updating context budgets", successMessage: "Context budgets updated; restart Codex", timeoutMs: CORE_SETUP_TIMEOUT_MS };
@@ -1010,8 +1015,9 @@ class RuntimeHost {
     const updated = this.runtimeConfigSnapshot().config;
     return { ...result, ...normalizeContextWindows(updated),
       experimentalContextTripleBudget: updated.experimentalContextTripleBudget === true,
+      contextBudget: updated.contextBudget,
       contextPreferenceSources: updated.contextPreferenceSources,
-      budgetChanged: tripleBudget !== (current.config.experimentalContextTripleBudget === true) };
+      budgetChanged: updated.contextBudget !== current.config.contextBudget };
   }
 
   async setContextTripleBudget(enabled) {
@@ -1031,8 +1037,12 @@ class RuntimeHost {
     }
     const experimentalContextTripleBudget = experimentalContextFiles
       && (patch.experimentalContextTripleBudget ?? current.config?.experimentalContextTripleBudget === true);
-    const budgetChanged = (current.config?.experimentalContextFiles === true && current.config?.experimentalContextTripleBudget === true)
-      !== experimentalContextTripleBudget;
+    // The triple toggle switches only between triple and standard; it leaves a web-safe or standard
+    // budget unchanged when it is turned off. Without file transport a triple budget returns to web-safe.
+    const wasTriple = current.config?.experimentalContextFiles === true && current.config?.experimentalContextTripleBudget === true;
+    const budgetFlag = patch.experimentalContextTripleBudget === true ? CONTEXT_BUDGET_FLAGS.triple
+      : patch.experimentalContextTripleBudget === false && wasTriple ? CONTEXT_BUDGET_FLAGS.standard : undefined;
+    const budgetChanged = experimentalContextTripleBudget !== wasTriple;
     const development = this.launcherProfile === "development";
     const args = [
       ...(development ? ["dev", "setup"] : ["setup"]),
@@ -1043,7 +1053,7 @@ class RuntimeHost {
       "--acknowledge-unofficial",
       ...(development ? [] : ["--restart-service"]),
       ...(patch.experimentalContextFiles === undefined ? [] : [experimentalContextFiles ? "--context-files" : "--no-context-files"]),
-      ...(patch.experimentalContextTripleBudget === undefined ? [] : [experimentalContextTripleBudget ? "--context-triple-budget" : "--standard-context-budget"]),
+      ...(budgetFlag ? [budgetFlag] : []),
     ];
     if (current.config?.autoApproveToolCalls === true) args.push("--auto-approve-tool-calls");
     const options = {
@@ -1054,9 +1064,10 @@ class RuntimeHost {
     const result = development
       ? await this.runDevSetup("context-files", args, options)
       : await this.runSetup("context-files", args, options);
+    const updated = this.runtimeConfigSnapshot().config;
     return { ...result, mode: current.mode, enabled: experimentalContextFiles,
       experimentalContextFiles, experimentalContextTripleBudget, budgetChanged,
-      contextPreferenceSources: this.runtimeConfigSnapshot().config?.contextPreferenceSources };
+      contextBudget: updated?.contextBudget, contextPreferenceSources: updated?.contextPreferenceSources };
   }
 
   async setSkillAttachments(enabled) {

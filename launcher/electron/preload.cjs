@@ -61,7 +61,7 @@ contextBridge.exposeInMainWorld("codexWebLauncher", {
   setAutostart: (enabled) => ipcRenderer.invoke("launcher:autostart", enabled),
   setContextFiles: (enabled) => ipcRenderer.invoke("launcher:context-files", enabled),
   setContextTripleBudget: (enabled) => ipcRenderer.invoke("launcher:context-triple-budget", enabled),
-  setContextBudget: tripleBudget => ipcRenderer.invoke("launcher:context-budget", tripleBudget),
+  setContextBudget: budget => ipcRenderer.invoke("launcher:context-budget", budget),
   applyPendingSettings: () => ipcRenderer.invoke("launcher:apply-pending-settings"),
   setSkillAttachments: (enabled) => ipcRenderer.invoke("launcher:skill-attachments", enabled),
   setFreshConversationPerTurn: (enabled) => ipcRenderer.invoke("launcher:fresh-conversation-per-turn", enabled),

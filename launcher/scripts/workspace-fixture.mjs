@@ -39,12 +39,12 @@ export const installWorkspaceFixture = ()=>{
  state.requestScheduling={maxConcurrent:4,queueTimeoutMinutes:15,minSendIntervalSeconds:3};state.requestSchedulingRevision=1;
  state.runtimeParameters={retainedTabTarget:5,idleTabMinutes:30,stallMinutes:5,attachmentMinutes:2,maxRetries:3,manualSubmitSeconds:60,manualCompactionSubmitSeconds:120};
  state.runtimeParameterSources=Object.fromEntries(Object.keys(state.runtimeParameters).map(key=>[key,'default']));
- state.contextWindows={fast:80000,standard:272000};state.contextWindowSources={fast:'default',standard:'default'};
+ state.contextWindows={fast:80000,standard:272000};state.contextWindowSources={fast:'default',standard:'default'};state.contextBudget='web';
  window.codexWebLauncher=new Proxy({
- setContextBudget:async(tripleBudget)=>{
-  window.__fixture.calls.push(['setContextBudget',tripleBudget]);
+ setContextBudget:async(budget)=>{
+  window.__fixture.calls.push(['setContextBudget',budget]);
   if(window.__fixture.failBudgetSave)throw new Error('Fixture budget save failed');
-  return preference({experimentalContextTripleBudget:tripleBudget});
+  return preference({contextBudget:budget,experimentalContextTripleBudget:budget==='triple'});
  },
  queueStatus:async()=>({status:'ready',currentMcpScope:null,savedRevision:state.requestSchedulingRevision,settings:state.requestScheduling,scheduler:{settings:state.requestScheduling,configRevision:state.requestSchedulingRevision,active:0,waiting:0,groups:[],pauseReasons:[],pausedReason:null}}),
  queryQueue:async(query)=>({items:[],groups:[],total:0,offset:query.offset??0,limit:query.limit??50,snapshotId:'fixture-queue'}),

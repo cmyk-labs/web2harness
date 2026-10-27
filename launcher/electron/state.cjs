@@ -11,6 +11,7 @@ const SESSION_REFRESH_REMINDER_INTERVAL_MS = 48 * 60 * 60 * 1000;
 const { normalizeContextPreferences } = require("../shared/context-preferences.cjs");
 const { normalizeContextWindows } = require("../shared/context-budgets.cjs");
 const { validatePendingSettings } = require("../shared/pending-settings.cjs");
+const budgetOptions = require("../shared/context-budget-options.json");
 
 const DEFAULT_STATE = Object.freeze({
   version: 1,
@@ -29,6 +30,7 @@ const DEFAULT_STATE = Object.freeze({
   experimentalContextFiles: true,
   contextPreferenceSources: { files: "default", budget: "default" },
   experimentalContextTripleBudget: false,
+  contextBudget: "web",
   experimentalSkillAttachments: false,
   experimentalFreshConversationPerTurn: false,
   useSavedChats: false,
@@ -118,9 +120,11 @@ function readState(filePath) {
     ]) {
       if (state[key] !== undefined && typeof state[key] !== "boolean") delete state[key];
     }
+    // Pass the stored budget, not the default: a legacy explicit standard choice has no contextBudget.
     const preferences = normalizeContextPreferences({ ...state, contextPreferenceSources: parsed.contextPreferenceSources,
+      contextBudget: budgetOptions.budgets.includes(parsed.contextBudget) ? parsed.contextBudget : undefined,
       contextWindows: parsed.contextWindows, contextWindowSources: parsed.contextWindowSources });
-    for (const key of ["experimentalContextFiles", "experimentalContextTripleBudget", "contextPreferenceSources", "contextWindows", "contextWindowSources"]) state[key] = preferences[key];
+    for (const key of ["experimentalContextFiles", "experimentalContextTripleBudget", "contextBudget", "contextPreferenceSources", "contextWindows", "contextWindowSources"]) state[key] = preferences[key];
     if (state.coreSetupComplete && ["fast", "standard"].some(key =>
       parsed.contextWindows?.[key] !== undefined && parsed.contextWindows[key] !== state.contextWindows[key])) {
       state.codexCatalogVerified = false;
@@ -162,7 +166,7 @@ function createStateStore(filePath) {
     update(patch) {
       const next = { ...state, ...patch, version: 1 };
       writeState(filePath, next);
-      const changed = Object.keys(patch).filter(key => ["language", "autoStart", "keepRunningOnClose", "browserInteractionMode", "experimentalContextFiles", "experimentalContextTripleBudget", "experimentalSkillAttachments", "experimentalFreshConversationPerTurn", "useSavedChats", "zeroRiskProEnabled"].includes(key) && state[key] !== next[key]);
+      const changed = Object.keys(patch).filter(key => ["language", "autoStart", "keepRunningOnClose", "browserInteractionMode", "experimentalContextFiles", "experimentalContextTripleBudget", "contextBudget", "experimentalSkillAttachments", "experimentalFreshConversationPerTurn", "useSavedChats", "zeroRiskProEnabled"].includes(key) && state[key] !== next[key]);
       const changes = changed.map(changedKey => ({ changedKey, previous: state[changedKey], next: next[changedKey] }));
       state = next;
       if (changes.length) { try { observer?.({ changes, outcome: "persisted" }); } catch {} }

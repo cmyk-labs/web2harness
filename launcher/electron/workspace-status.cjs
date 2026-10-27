@@ -19,6 +19,7 @@ function workspaceStatus(runtimeHost) {
       proAvailable: current.config?.proAvailable === true,
       experimentalContextFiles: current.config?.experimentalContextFiles === true,
       experimentalContextTripleBudget: current.config?.experimentalContextFiles === true && current.config?.experimentalContextTripleBudget === true,
+      contextBudget: current.config?.contextBudget ?? "web",
       browserInteractionMode: current.config?.browserInteractionMode ?? "automatic",
       zeroRiskProEnabled: current.config?.zeroRiskProEnabled === true,
     } : null,

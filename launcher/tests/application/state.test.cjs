@@ -19,6 +19,7 @@ test("legacy custom windows normalize and invalidate the catalog while preservin
     const state = createStateStore(file).read();
     assert.deepEqual(state.contextWindows, { fast: 80000, standard: 272000 });
     assert.equal(state.experimentalContextTripleBudget, triple);
+    assert.equal(state.contextBudget, triple ? "triple" : "standard", "a legacy explicit choice survives the web-safe default");
     assert.equal(state.language, "zh-CN");
     assert.equal(state.codexCatalogVerified, false);
     assert.equal(state.codexRestartRequired, true);
@@ -92,6 +93,7 @@ test("launcher state persists onboarding, language, and autostart atomically", (
       experimentalContextFiles: true,
       contextPreferenceSources: { files: "default", budget: "default" },
       experimentalContextTripleBudget: false,
+      contextBudget: "web",
       experimentalSkillAttachments: false,
       experimentalFreshConversationPerTurn: false,
       useSavedChats: false,
@@ -130,6 +132,7 @@ test("launcher state persists onboarding, language, and autostart atomically", (
       experimentalContextFiles: true,
       contextPreferenceSources: { files: "default", budget: "default" },
       experimentalContextTripleBudget: false,
+      contextBudget: "web",
       experimentalSkillAttachments: false,
       experimentalFreshConversationPerTurn: false,
       useSavedChats: false,
@@ -241,6 +244,7 @@ test("persisted sidebar corruption is repaired without changing the rest of laun
       experimentalContextFiles: true,
       contextPreferenceSources: { files: "default", budget: "default" },
       experimentalContextTripleBudget: false,
+      contextBudget: "web",
       experimentalSkillAttachments: false,
       experimentalFreshConversationPerTurn: false,
       useSavedChats: false,
