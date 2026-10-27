@@ -26,6 +26,8 @@ export function responseSourceBlocksFallback(result: ChatGptResponseSourceResult
 const object = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
 const publicText = (m: Message) => m.role === "assistant" && ["final", "commentary"].includes(m.channel as string)
   && m.recipient === "all" && !m.hidden && m.contentType === "text";
+// ChatGPT ends a reply at its output limit with one of these finish types; the text is truncated.
+const outputLimitFinishes = new Set(["max_tokens", "length"]);
 const ancillaryTypes = new Set(["resume_conversation_token", "message_marker", "server_ste_metadata",
   "conversation_detail_metadata", "title_generation", "conversation_title", "moderation", "url_moderation"]);
 // An unknown event with these keys could carry a mutation, selection or failure that this
@@ -134,6 +136,12 @@ export class ChatGptResponseSource {
       completion: m.complete === undefined ? "missing" : m.complete ? "complete" : "incomplete",
       finish: m.finishType === undefined ? "missing" : m.finishType === "stop" ? "stop" : "other" })) }; }
 
+  /** Unfinished public text; a reply cut at the output limit is reported separately. */
+  private incompleteRejection(): { state: "rejected"; reason: string } {
+    return { state: "rejected", reason: [...this.messages.values()].some(m => publicText(m)
+      && m.finishType !== undefined && outputLimitFinishes.has(m.finishType)) ? "response_output_limit" : "response_message_incomplete" };
+  }
+
   private completedMessage(savedAncestors?: ReadonlySet<string>): Message | Exclude<ChatGptResponseSourceResult, { state: "complete" }> {
     if (this.failure) return { state: "rejected", reason: this.failure };
     if (this.handedOff || this.deferredToDom) {
@@ -144,7 +152,7 @@ export class ChatGptResponseSource {
         || (m.finishType !== undefined && m.finishType !== "stop")
         || (m.status !== undefined && m.status !== "in_progress" && m.status !== "finished_successfully")
         || (m.endTurn === true && m.status !== "finished_successfully")))) {
-        return { state: "rejected", reason: "response_message_incomplete" };
+        return this.incompleteRejection();
       }
       return { state: "rejected", reason: this.handedOff ? "response_stream_handoff" : this.deferredToDom!, kind: "unsupported" };
     }
@@ -153,7 +161,7 @@ export class ChatGptResponseSource {
     if ([...this.messages.values()].some(m => publicText(m) && (m.complete === false
       || (m.finishType !== undefined && m.finishType !== "stop")
       || (m.status !== undefined && m.status !== "in_progress" && m.status !== "finished_successfully")))) {
-      return { state: "rejected", reason: "response_message_incomplete" };
+      return this.incompleteRejection();
     }
     const finals = [...this.messages.values()].filter(m => m.role === "assistant" && m.channel === "final"
       && m.recipient === "all" && !m.hidden && m.endTurn === true);
@@ -166,7 +174,7 @@ export class ChatGptResponseSource {
     const message = finals[0]!;
     if (message.status !== "finished_successfully" || message.complete === false
       || (message.finishType !== undefined && message.finishType !== "stop")) {
-      return { state: "rejected", reason: "response_message_incomplete" };
+      return this.incompleteRejection();
     }
     const seen = new Set(savedAncestors);
     if (savedAncestors) {
@@ -185,13 +193,13 @@ export class ChatGptResponseSource {
     for (const prior of this.messages.values()) {
       if (!publicText(prior)) continue;
       if (prior.complete === false || (prior.finishType !== undefined && prior.finishType !== "stop")) {
-        return { state: "rejected", reason: "response_message_incomplete" };
+        return this.incompleteRejection();
       }
       if (prior.status === "finished_successfully") continue;
       const superseded = prior.channel === "commentary" && prior.status === "in_progress"
         && seen.has(prior.id) && prior.id !== message.id && prior.endTurn !== true
         && prior.complete === undefined && prior.finishType === undefined;
-      if (!superseded) return { state: "rejected", reason: "response_message_incomplete" };
+      if (!superseded) return this.incompleteRejection();
     }
     return message;
   }
@@ -204,7 +212,7 @@ export class ChatGptResponseSource {
     if ("state" in message) {
       // An unsupported source no longer decides completion; the DOM validator does.
       if (message.state === "rejected") return { state: message.kind === "unsupported"
-        ? this.inputSeen ? "generating" : "unknown" : message.reason === "response_message_incomplete" ? "interrupted" : "failed" };
+        ? this.inputSeen ? "generating" : "unknown" : ["response_message_incomplete", "response_output_limit"].includes(message.reason) ? "interrupted" : "failed" };
       if (message.state === "awaiting_final") return { state: "awaiting_final", conversationId: message.conversationId };
       return { state: this.inputSeen ? "generating" : "unknown" };
     }

@@ -94,7 +94,7 @@ test("readback cannot repair upstream errors, conflicting identities, interrupti
     { metadata: { finish_details: { type: "length" } } },
   ]) {
     const snapshot = saved(); snapshot.mapping.answer.message = { ...final, ...change } as typeof final;
-    expect(pending().reconcileSavedConversation(snapshot)).toMatchObject({ state: "rejected", reason: "response_message_incomplete" });
+    expect(pending().reconcileSavedConversation(snapshot)).toMatchObject({ state: "rejected", reason: JSON.stringify(change).includes("\"length\"") ? "response_output_limit" : "response_message_incomplete" });
   }
   const conflict: any = saved();
   conflict.mapping.hidden.message = { ...final, id: "hidden" };

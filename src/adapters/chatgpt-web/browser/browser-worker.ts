@@ -1,7 +1,7 @@
 import { diagnosticContext, diagnosticEvent, diagnosticError } from "../../../diagnostics";
 import { acquireOwnedBrowserResource } from "./owned-browser-resource";
 import { operationStage } from "../../../runtime/operation-stage";
-import { chatGptMarkdownFailure } from "../adapter-error";
+import { chatGptMarkdownFailure, chatGptOutputLimitFailure } from "../adapter-error";
 import { chatGptWebQueueModel } from "../../../models/chatgpt-web-queue-model";
 import { CompletionFenceWait, type CompletionFenceState, type CompletionFenceCommit } from "../tools/completion-fence";
 import { observeMcpCompletion } from "./mcp-call-observation";
@@ -4038,6 +4038,7 @@ export class ChatGptBrowserWorker {
       const checkedSource = () => {
         const source = responseSource.result();
         if (responseSourceBlocksFallback(source)) {
+          if (source.state === "rejected" && source.reason === "response_output_limit") throw chatGptOutputLimitFailure(turn.uiLanguage);
           throw new ChatGptWebAdapterError(`ChatGPT response source could not be verified: ${source.state === "rejected" ? source.reason : "invalid"}`, {
             status: 502, errorType: "server_error", code: "chatgpt_response_source_invalid", retryable: false,
           });

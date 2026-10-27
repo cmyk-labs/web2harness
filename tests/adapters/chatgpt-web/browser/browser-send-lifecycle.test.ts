@@ -118,7 +118,7 @@ test.each(["preflight-failed", "ready-changed", "unknown", "confirmed", "duplica
   }, 40_000, // An intact source performs the production 30-second read-only reconciliation.
 );
 
-test.each(["complete", "incomplete", "late-accepted", "late-timeout", "duplicate-request", "cancelled", "disconnected", "delayed-source", "delayed-cancel", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "no-final", "saved-no-final", "saved-recovered", "progress-source", "progress-dom", "progress-cancel", "progress-consumer"])("worker handles an identity-bound %s source without relying on a rendered answer", async state => {
+test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-timeout", "duplicate-request", "cancelled", "disconnected", "delayed-source", "delayed-cancel", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "no-final", "saved-no-final", "saved-recovered", "progress-source", "progress-dom", "progress-cancel", "progress-consumer"])("worker handles an identity-bound %s source without relying on a rendered answer", async state => {
   const root = mkdtempSync(join(tmpdir(), "web2harness-source-worker-"));
   let acceptanceTimer: ReturnType<typeof setTimeout> | undefined;
   let clockRestore: (() => void) | undefined;
@@ -134,7 +134,7 @@ test.each(["complete", "incomplete", "late-accepted", "late-timeout", "duplicate
     const frames = ["v1", { type: "input_message", conversation_id: "current", input_message: user },
       { p: "", o: "add", v: { conversation_id: "current", message: { id: "answer", author: { role: "assistant" }, channel: "final", recipient: "all",
         content: { content_type: "text", parts: [text] }, status: state !== "incomplete" ? "finished_successfully" : "finished_partial", end_turn: true,
-        metadata: { parent_id: user.id, is_complete: true, finish_details: { type: "stop" } } } } },
+        metadata: { parent_id: user.id, is_complete: true, finish_details: { type: state === "output-limit" ? "max_tokens" : "stop" } } } } },
       { type: "message_stream_complete", conversation_id: "current" }, "[DONE]"];
     if (domFallback) (frames[2] as any).v.message.metadata.model_dil_v2 = {
       fallbackMarkdownVersion: 2, fallbackMarkdown: text,
@@ -262,7 +262,7 @@ test.each(["complete", "incomplete", "late-accepted", "late-timeout", "duplicate
     let completedResponses = 0;
     const result = worker.runBrowserTurnObserved({ traceId: `source-${state}`, modelId: "gpt-5.6-sol", reasoning: "xhigh",
       capabilities: { localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: false },
-      queueTicket: { id: "source-task", secret: "source-secret" }, abortSignal: cancel.signal,
+      queueTicket: { id: "source-task", secret: "source-secret" }, abortSignal: cancel.signal, ...(state === "output-limit" ? { uiLanguage: "zh-CN" } : {}),
       prepare: async () => ({ text: "input", images: [], release() {} }), onTextDelta: (delta: string) => { deliveryOrder.push("answer"); deltas.push(delta); if (state === "consumer-failed") throw consumerFailure; },
       onCommentary: (delta: string) => { deliveryOrder.push("commentary"); commentary.push(delta); if (state === "progress-consumer") throw consumerFailure; },
       onResponseCompleted: () => { completedResponses++; },
@@ -291,6 +291,7 @@ test.each(["complete", "incomplete", "late-accepted", "late-timeout", "duplicate
     else if (state === "consumer-failed") { await expect(result).rejects.toBe(consumerFailure); expect(deltas).toEqual([text]); }
     else if (state === "delayed-cancel") { await expect(result).rejects.toMatchObject({ name: "AbortError" }); expect(deltas).toEqual([]); }
     else if (state === "incomplete") { await expect(result).rejects.toMatchObject({ code: "chatgpt_response_source_invalid" }); expect(deltas).toEqual([]); }
+    else if (state === "output-limit") { await expect(result).rejects.toMatchObject({ code: "chatgpt_output_limit", retryable: false, message: expect.stringContaining("单条回复长度上限") }); expect(deltas).toEqual([]); }
     else if (state === "cancelled") { await expect(result).rejects.toThrow(); expect(deltas).toEqual([]); }
     else { await expect(result).rejects.toMatchObject({ code: "chatgpt_send_outcome_unknown" }); expect(deltas).toEqual([]); }
     expect(presses).toBe(1);
@@ -302,11 +303,11 @@ test.each(["complete", "incomplete", "late-accepted", "late-timeout", "duplicate
       else { expect(bindingStarted).toBeTrue(); expect(bindingRetired).toBeTrue(); }
     }
     expect(receipts).toEqual([{ id: "source-task", secret: "source-secret", permit: "source-permit",
-      outcome: progress || ["complete", "incomplete", "late-accepted", "late-timeout", "delayed-source", "delayed-cancel", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "no-final", "saved-no-final", "saved-recovered"].includes(state) ? "confirmed" : "unknown" }]);
+      outcome: progress || ["complete", "incomplete", "output-limit", "late-accepted", "late-timeout", "delayed-source", "delayed-cancel", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "no-final", "saved-no-final", "saved-recovered"].includes(state) ? "confirmed" : "unknown" }]);
     const archives = readdirSync(join(root, "diagnostics")).filter(name => name.startsWith("response-source-"));
     const artifacts = archives.filter(name => existsSync(join(root, "diagnostics", name, "response-source.private.json")));
     if (state === "cancelled") expect(archives).toEqual([]);
-    if (["incomplete", "duplicate-request", "disconnected", "consumer-failed", "foreign-dom", "partial-dom", "no-final", "saved-no-final", "progress-consumer"].includes(state)) {
+    if (["incomplete", "output-limit", "duplicate-request", "disconnected", "consumer-failed", "foreign-dom", "partial-dom", "no-final", "saved-no-final", "progress-consumer"].includes(state)) {
       expect(artifacts).toHaveLength(1);
       const artifact = JSON.parse(readFileSync(join(root, "diagnostics", artifacts[0]!, "response-source.private.json"), "utf8"));
       expect(artifact.format).toBe("chatgpt-public-response-events");

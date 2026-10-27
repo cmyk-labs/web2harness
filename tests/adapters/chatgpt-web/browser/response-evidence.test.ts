@@ -134,7 +134,8 @@ test.each([
   ["complete missing", { finish_details: { type: "stop" } }, "missing", "stop", undefined],
   ["complete false", { is_complete: false, finish_details: { type: "stop" } }, "incomplete", "stop", "response_message_incomplete"],
   ["finish missing", { is_complete: true }, "complete", "missing", undefined],
-  ["length limit", { is_complete: true, finish_details: { type: "length" } }, "complete", "other", "response_message_incomplete"],
+  ["length limit", { is_complete: true, finish_details: { type: "length" } }, "complete", "other", "response_output_limit"],
+  ["output token limit", { is_complete: true, finish_details: { type: "max_tokens" } }, "complete", "other", "response_output_limit"],
 ] as const)("completion diagnostics replay %s with the same delivery decision", (_name, metadata, completion, finish, reason) => {
   const source = capture(["v1", input, envelope(message({ status: "finished_successfully", end_turn: true,
     content: { content_type: "text", parts: ["answer"] }, metadata: { parent_id: binding.userMessageId, ...metadata } })), ...tail]);

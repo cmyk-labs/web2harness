@@ -33,6 +33,14 @@ export function chatGptMarkdownFailure(language: "en" | "zh-CN" = "en", cause?: 
   { status: 502, errorType: "server_error", code: "browser_stream_inconsistent", retryable: false, cause });
 }
 
+/** ChatGPT stopped the reply at its maximum reply size; the truncated text is never an answer. */
+export function chatGptOutputLimitFailure(language: "en" | "zh-CN" = "en"): ChatGptWebAdapterError {
+  return new ChatGptWebAdapterError(language === "zh-CN"
+    ? "ChatGPT 的回答达到单条回复长度上限，在完成前被截断。截断的内容没有作为回答或工具调用交付。请要求更简短的回答，或把大段内容拆成多次较小的工具调用后再继续。"
+    : "ChatGPT reached its maximum reply size and stopped before finishing. The truncated reply was not delivered as an answer or tool calls. Ask for a shorter answer, or split large content into several smaller tool calls, then continue.",
+  { status: 502, errorType: "server_error", code: "chatgpt_output_limit", retryable: false });
+}
+
 // Fixed, payload-free causes survive the broker/helper boundaries. An accepted Web request is
 // never safe to resend merely because its response could not be observed or validated.
 const responseFailureMessages = {

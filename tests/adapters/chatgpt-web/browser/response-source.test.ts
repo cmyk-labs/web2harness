@@ -99,7 +99,7 @@ test("observed Pro handoff delegates only to independent answer validation, neve
     { metadata: { parent_id: user.id, finish_details: { type: "length" } } }]) {
     const rejected = project(["v1", { type: "input_message", input_message: user, conversation_id: binding.conversationId },
       { message: message(incomplete) }, handoff, "[DONE]"]).result();
-    expect(rejected).toMatchObject({ state: "rejected", reason: "response_message_incomplete" });
+    expect(rejected).toMatchObject({ state: "rejected", reason: JSON.stringify(incomplete).includes("\"length\"") ? "response_output_limit" : "response_message_incomplete" });
     expect(responseSourceBlocksFallback(rejected)).toBeTrue();
   }
 });
@@ -259,7 +259,8 @@ test("optional terminal metadata does not override successful completion, identi
   }
   for (const [metadata, status, reason] of [
     [{ is_complete: false }, "finished_successfully", "response_message_incomplete"],
-    [{ finish_details: { type: "length" } }, "finished_successfully", "response_message_incomplete"],
+    [{ finish_details: { type: "length" } }, "finished_successfully", "response_output_limit"],
+    [{ is_complete: true, finish_details: { type: "max_tokens" } }, "other", "response_output_limit"],
     [{ finish_details: {} }, "finished_successfully", "response_message_incomplete"],
     [{ finish_details: null }, "finished_successfully", "response_message_incomplete"],
     [{}, "finished_partial", "response_message_incomplete"],
@@ -282,13 +283,14 @@ test("the message marker does not freeze the response before DONE", () => {
   source.push(wire([{ p: "/message/content/parts/0", o: "append", v: " answer" }, "[DONE]"]));
   source.finish();
   expect(source.result()).toMatchObject({ state: "complete", text: "complete answer" });
-  for (const negative of [
-    { p: "/message/metadata/is_complete", o: "replace", v: false },
-    { p: "/message/metadata/finish_details", o: "replace", v: { type: "length" } },
-    { p: "/message/status", o: "replace", v: "interrupted" },
-  ]) {
+  for (const [negative, reason] of [
+    [{ p: "/message/metadata/is_complete", o: "replace", v: false }, "response_message_incomplete"],
+    [{ p: "/message/metadata/finish_details", o: "replace", v: { type: "length" } }, "response_output_limit"],
+    [{ p: "/message/metadata/finish_details", o: "replace", v: { type: "max_tokens" } }, "response_output_limit"],
+    [{ p: "/message/status", o: "replace", v: "interrupted" }, "response_message_incomplete"],
+  ] as const) {
     const result = project([...frames, negative, "[DONE]"]).result();
-    expect(result).toEqual({ state: "rejected", reason: "response_message_incomplete" });
+    expect(result).toEqual({ state: "rejected", reason });
     expect(responseSourceBlocksFallback(result)).toBeTrue();
   }
   const unknown = project([...frames, { p: "/unsupported-projection", o: "replace", v: {} }, "[DONE]"]).result();
@@ -307,7 +309,7 @@ test("removing optional completion metadata restores absence, not explicit failu
     expect(project(frames).result()).toMatchObject({ state: "complete", text: "complete answer" });
     for (const [key, value] of [["is_complete", false], ["finish_details", { type: "length" }], ["finish_details", null]]) {
       const negative = [...frames.slice(0, -2), { p: `/message/metadata/${key}`, o: "add", v: value }, ...frames.slice(-2)];
-      expect(project(negative).result()).toEqual({ state: "rejected", reason: "response_message_incomplete" });
+      expect(project(negative).result()).toEqual({ state: "rejected", reason: JSON.stringify(value).includes("\"length\"") ? "response_output_limit" : "response_message_incomplete" });
     }
   }
 });
@@ -381,7 +383,7 @@ test("completed descendant final supersedes an unfinished nonterminal commentary
     { metadata: { parent_id: user.id, finish_details: { type: "length" } } },
   ]) {
     const bad = structuredClone(values); (bad[2] as any).message = { ...commentary, ...change };
-    expect(project(bad).result()).toMatchObject({ state: "rejected", reason: "response_message_incomplete" });
+    expect(project(bad).result()).toMatchObject({ state: "rejected", reason: JSON.stringify(change).includes("\"length\"") ? "response_output_limit" : "response_message_incomplete" });
   }
   const sibling = structuredClone(values); (sibling[4] as any).message.metadata.parent_id = user.id;
   expect(project(sibling).result()).toMatchObject({ state: "rejected", reason: "response_message_incomplete" });

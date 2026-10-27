@@ -435,6 +435,7 @@ describe("nativeToolCallContractLines", () => {
     expect(joined).toContain("exact declared namespace, name and kind");
     expect(joined).toContain('"input":"<raw source>"');
     expect(joined).toContain("JSON escaping is transport encoding only");
+    expect(joined).toContain("Each ChatGPT reply has a maximum size");
   });
 });
 

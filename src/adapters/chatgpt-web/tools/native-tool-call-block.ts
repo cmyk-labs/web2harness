@@ -354,5 +354,6 @@ export function nativeToolCallContractLines(): string[] {
     "Return custom exec source unchanged in input. Codex executes it; do not run it using this page's own tools or connector.",
     "Only original Codex function_call_output/custom_tool_call_output/tool_search_output items matched to their outer call_id prove a Codex execution or discovered capability. Webpage tool messages belong to a different runtime, even when their names are identical. After returning a call block, wait for the matching Codex tool output before reporting its outcome. When no call is needed, return the requested answer without a call block.",
     "JSON escaping is transport encoding only. Preserve raw custom input after JSON decoding, including newlines and backslashes.",
+    "Each ChatGPT reply has a maximum size. Keep every reply, including any call block and the final answer, well within it: split large file contents or patches across several smaller calls or rounds, and keep the final answer focused. A reply cut off at that limit is rejected, not delivered.",
   ];
 }
