@@ -114,7 +114,7 @@ Linux 构建按工作流准备兼容 libnotify 和自有 AppImage 工具集。ar
 
 所有新版发布均要求离线设备授权。通过 `WEB2HARNESS_LICENSE_KEYS_FILE` 提供正式公钥清单，发布工作流读取纯公钥仓库变量 `WEB2HARNESS_LICENSE_PUBLIC_KEYS_JSON`。私钥和独立签发工具不得进入 Git 或 CI，详见[授权说明](licensing.zh-CN.md)。CI 夹具包使用临时开发公钥，不得发布。现有能力基线之外必须执行 CAP-006。
 
-`scripts/build-runtime-bundle.ts` 构建 CLI、中断 hook 和浏览器 helper，嵌入 Bun，并写入包含文件哈希和包身份的 manifest。入口文件打包全部依赖，只有运行时从 `node_modules` 加载的除外：`playwright-core`（及其 BiDi 浏览器类型使用的 `chromium-bidi`）和 `tiktoken`（WebAssembly）。只安装这些包及其生产依赖，包内文件因此只有几百个；`THIRD_PARTY_NOTICES.txt` 仍涵盖所有被打包的依赖。验证迁移后的包，不能只验证源码树：
+`scripts/build-runtime-bundle.ts` 构建 CLI、中断 hook 和浏览器 helper，嵌入 Bun，并写入包含文件哈希和包身份的 manifest。入口文件打包全部依赖，只有运行时从 `node_modules` 加载的除外：`playwright-core` 和 `tiktoken`（WebAssembly）。Playwright 的可选依赖 `chromium-bidi` 不再安装，因为运行时从不选择 `bidi-` 浏览器通道；如需使用，须先重新加入该依赖。只安装这些包及其生产依赖，包内文件因此只有几百个；`THIRD_PARTY_NOTICES.txt` 仍涵盖所有被打包的依赖。验证迁移后的包，不能只验证源码树：
 
 ```bash
 bun run smoke

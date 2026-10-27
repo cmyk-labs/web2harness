@@ -62,9 +62,9 @@ const licenseDefine = { __WEB2HARNESS_LICENSE_KEYS__: JSON.stringify(licenseKeys
 const appDir = join(output, "app");
 // Only these packages load from node_modules at runtime; the entry files bundle every other
 // dependency, so setup copies and checks a few hundred files instead of thousands. Playwright
-// reads its own package files and loads chromium-bidi for its BiDi browser type; tiktoken
-// loads its WebAssembly from its package directory.
-const runtimePackages = ["playwright-core", "chromium-bidi", "tiktoken"];
+// reads its own package files; tiktoken loads its WebAssembly from its package directory.
+// Playwright's optional chromium-bidi is not shipped: the runtime never selects a BiDi channel.
+const runtimePackages = ["playwright-core", "tiktoken"];
 const runtimeDir = join(output, "runtime");
 const binDir = join(output, "bin");
 

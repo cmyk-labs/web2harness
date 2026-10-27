@@ -62,8 +62,6 @@ const resourceSmoke = Bun.spawnSync([runtimeExecutable, "-e", `
   if (encoder.encode('runtime resource check').length === 0) throw Error('Tokenizer failed');
   encoder.free();
   if (require('playwright-core').chromium.name() !== 'chromium') throw Error('Playwright failed');
-  require('chromium-bidi/lib/cjs/bidiMapper/BidiMapper');
-  require('chromium-bidi/lib/cjs/cdp/CdpConnection');
 `], { cwd: join(runtimeRoot, "app"), stdout: "pipe", stderr: "pipe" });
 if (resourceSmoke.exitCode !== 0) throw new Error(`Relocated runtime resources failed: ${resourceSmoke.stderr.toString()}`);
 // Every other dependency is bundled into the entry files.
