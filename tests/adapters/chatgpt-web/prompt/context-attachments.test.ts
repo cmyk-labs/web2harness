@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createContextFile, validateContextFile } from "../../../../src/adapters/chatgpt-web/prompt/context-attachments";
 import { compileChatGptWebPrompt } from "../../../../src/adapters/chatgpt-web/prompt/compile";
 import { chatGptPromptFilePayloads } from "../../../../src/adapters/chatgpt-web/browser/browser-worker";
+import { CHATGPT_WEB_INSTANT_COMPOSER_CHAR_LIMIT } from "../../../../src/models/chatgpt-web-context";
 import type { CodexParsedRequest } from "../../../../src/types";
 
 const capabilities = { localToolsEnabled: false, nativeToolsEnabled: true, solAvailable: true, extraHighAvailable: true, proAvailable: false };
@@ -11,29 +12,45 @@ function request(text: string): CodexParsedRequest {
     systemPrompt: ["Keep the user's original constraints."], messages: [{ role: "user", content: text, timestamp: 1 }],
   } };
 }
-function compile(parsed: CodexParsedRequest) { return compileChatGptWebPrompt(parsed, capabilities, undefined, options); }
+function compile(parsed: CodexParsedRequest, triple = false) {
+  return compileChatGptWebPrompt(parsed, { ...capabilities, experimentalContextFiles: true, experimentalContextTripleBudget: triple }, undefined, options);
+}
+// Plus Instant has the measured 211,256-character composer: 150,000 characters fit, 250,000 do not.
+const fitting = () => request("word ".repeat(30_000));
+const oversized = () => request("word ".repeat(50_000));
 
 test("small contexts remain inline and disabling file transfer never changes the transport", () => {
   const small = compile(request("Read the file and report."));
   expect(small.contextFile).toBeUndefined();
   expect(small.text).toContain("<codex_context_json>");
-  const large = request("word ".repeat(30_000));
-  expect(compileChatGptWebPrompt(large, capabilities).contextFile).toBeUndefined();
-  expect(compile(large).contextFile).toBeDefined();
+  expect(compileChatGptWebPrompt(oversized(), capabilities).contextFile).toBeUndefined();
+  expect(compile(oversized()).contextFile).toBeDefined();
 });
 
-test("the UTF-8 context envelope stays inline at 32 KiB and becomes a file above it", () => {
+test("either budget keeps a context inline while it fits one browser message", () => {
+  for (const triple of [false, true]) {
+    const fits = compile(fitting(), triple);
+    expect(fits.contextFile).toBeUndefined();
+    expect(fits.text).toContain("<codex_context_json>");
+    const file = compile(oversized(), triple);
+    expect(file.contextFile).toBeDefined();
+    expect(file.text).not.toContain("<codex_context_json>");
+  }
+});
+
+test("the measured composer limit, not 32 KiB, is the boundary of the file transport", () => {
   const parsed = request("");
-  const initial = compile(parsed);
-  const envelope = initial.text.split("<codex_context_json>\n")[1]!.split("\n</codex_context_json>")[0]!;
-  parsed.context.messages[0]!.content = " ".repeat(32 * 1024 - Buffer.byteLength(envelope, "utf8"));
-  expect(compile(parsed).contextFile).toBeUndefined();
+  const empty = compile(parsed).text.length;
+  parsed.context.messages[0]!.content = " ".repeat(CHATGPT_WEB_INSTANT_COMPOSER_CHAR_LIMIT - empty);
+  const atLimit = compile(parsed);
+  expect(atLimit.text.length).toBe(CHATGPT_WEB_INSTANT_COMPOSER_CHAR_LIMIT);
+  expect(atLimit.contextFile).toBeUndefined();
   parsed.context.messages[0]!.content += " ";
   expect(compile(parsed).contextFile).toBeDefined();
 });
 
 test("context attachment is byte-identical to the inline JSON including tool calls, results and schema", () => {
-  const parsed = request("任务开始\n" + "word ".repeat(30_000));
+  const parsed = request("任务开始\n" + "word ".repeat(50_000));
   parsed.context.tools = [{ name: "exec", description: "Run a command", parameters: { type: "object", properties: { cmd: { type: "string" } } } }];
   parsed.context.messages.push(
     { role: "assistant", content: [{ type: "toolCall", id: "call_123", name: "exec", arguments: { cmd: "echo 中文" } }], timestamp: 2 },
@@ -60,13 +77,14 @@ test("invalid context attachments and excessive attachment count fail explicitly
   expect(() => chatGptPromptFilePayloads({ text: "Read the file", contextFile, images: Array.from({ length: 10 }, (_, i) => ({ ref: `image-${i}`, imageUrl: "data:image/png;base64,iVBORw==" })) })).toThrow("10 attachments");
 });
 
-test("Unicode and JSON escaping count toward the same threshold without changing context budgets", () => {
-  for (const content of ["中".repeat(11_000), "`".repeat(6_000), "\\".repeat(17_000)]) {
-    const parsed = request(content);
-    expect(content.length).toBeLessThan(32 * 1024);
-    const file = compile(parsed);
+test("Unicode and JSON escaping count toward the composer limit without changing context budgets", () => {
+  // Each backtick is escaped to six characters and each backslash to two in the inline prompt.
+  for (const content of ["`".repeat(40_000), "\\".repeat(110_000)]) {
+    expect(content.length).toBeLessThan(CHATGPT_WEB_INSTANT_COMPOSER_CHAR_LIMIT);
+    const file = compile(request(content));
     expect(file.contextFile).toBeDefined();
     expect(JSON.parse(file.contextFile!.text).messages[0].content).toBe(content);
-    expect(compileChatGptWebPrompt(parsed, { ...capabilities, experimentalContextFiles: true, experimentalContextTripleBudget: true }, undefined, options)).toEqual(file);
+    expect(compile(request(content), true)).toEqual(file);
   }
+  expect(compile(request("中".repeat(100_000))).contextFile).toBeUndefined();
 });
