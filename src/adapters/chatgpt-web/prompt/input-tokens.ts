@@ -1,4 +1,6 @@
 import { CHATGPT_WEB_PLATFORM_RESERVE_TOKENS, chatGptWebImageTokenReserve } from "../../../models/chatgpt-web-models";
+import { CHATGPT_WEB_BACKEND_MODEL, type ChatGptWebAccountCapabilities, type ChatGptWebAdapterEffort } from "../../../models/chatgpt-web-model-types";
+import { resolveChatGptWebTransportLimits } from "../../../models/chatgpt-web-context";
 import { skillFileTokens } from "./skill-attachments";
 import { inputFileTokens } from "./file-attachments";
 import { estimateTokens } from "../../../lib/token-estimate";
@@ -20,6 +22,22 @@ export function estimateCompiledChatGptWebMessageTokens(
   const messages = compiledChatGptWebMessages(compiled);
   return Math.max(...messages.map((message, index) => estimateTokens(message, modelId)
     + (index === messages.length - 1 ? skillFileTokens(compiled.skillFiles, modelId) + inputFileTokens(compiled.files, modelId) : 0)));
+}
+
+/**
+ * Whether every compiled browser message stays within the measured composer and message limits
+ * that the worker enforces before sending. Other routes have no such limits.
+ */
+export function compiledChatGptWebMessagesFit(
+  compiled: CompiledChatGptWebPrompt,
+  modelId: string,
+  effort: ChatGptWebAdapterEffort,
+  capabilities: ChatGptWebAccountCapabilities,
+): boolean {
+  if (modelId !== CHATGPT_WEB_BACKEND_MODEL) return true;
+  const { browserMessageTokenLimit, browserComposerCharLimit } = resolveChatGptWebTransportLimits(modelId, effort, capabilities);
+  return (browserComposerCharLimit === undefined || compiledChatGptWebMaxMessageChars(compiled) <= browserComposerCharLimit)
+    && (browserMessageTokenLimit === undefined || estimateCompiledChatGptWebMessageTokens(compiled, modelId) <= browserMessageTokenLimit);
 }
 
 export function estimateCompiledChatGptWebInputTokens(

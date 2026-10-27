@@ -12,6 +12,9 @@ function request(text: string): CodexParsedRequest {
   } };
 }
 function compile(parsed: CodexParsedRequest) { return compileChatGptWebPrompt(parsed, capabilities, undefined, options); }
+// The 32 KiB file threshold applies to the triple budget; the standard budget stays inline while it fits.
+const tripleCapabilities = { ...capabilities, experimentalContextFiles: true, experimentalContextTripleBudget: true };
+function compileTriple(parsed: CodexParsedRequest) { return compileChatGptWebPrompt(parsed, tripleCapabilities, undefined, options); }
 
 test("small contexts remain inline and disabling file transfer never changes the transport", () => {
   const small = compile(request("Read the file and report."));
@@ -19,17 +22,27 @@ test("small contexts remain inline and disabling file transfer never changes the
   expect(small.text).toContain("<codex_context_json>");
   const large = request("word ".repeat(30_000));
   expect(compileChatGptWebPrompt(large, capabilities).contextFile).toBeUndefined();
-  expect(compile(large).contextFile).toBeDefined();
+  expect(compileTriple(large).contextFile).toBeDefined();
+});
+
+test("the standard budget keeps a context inline while it fits one browser message", () => {
+  // 150,000 characters fit the measured 211,256-character Instant composer; 250,000 do not.
+  const fits = compile(request("word ".repeat(30_000)));
+  expect(fits.contextFile).toBeUndefined();
+  expect(fits.text).toContain("<codex_context_json>");
+  const oversized = compile(request("word ".repeat(50_000)));
+  expect(oversized.contextFile).toBeDefined();
+  expect(oversized.text).not.toContain("<codex_context_json>");
 });
 
 test("the UTF-8 context envelope stays inline at 32 KiB and becomes a file above it", () => {
   const parsed = request("");
-  const initial = compile(parsed);
+  const initial = compileTriple(parsed);
   const envelope = initial.text.split("<codex_context_json>\n")[1]!.split("\n</codex_context_json>")[0]!;
   parsed.context.messages[0]!.content = " ".repeat(32 * 1024 - Buffer.byteLength(envelope, "utf8"));
-  expect(compile(parsed).contextFile).toBeUndefined();
+  expect(compileTriple(parsed).contextFile).toBeUndefined();
   parsed.context.messages[0]!.content += " ";
-  expect(compile(parsed).contextFile).toBeDefined();
+  expect(compileTriple(parsed).contextFile).toBeDefined();
 });
 
 test("context attachment is byte-identical to the inline JSON including tool calls, results and schema", () => {
@@ -41,7 +54,7 @@ test("context attachment is byte-identical to the inline JSON including tool cal
     { role: "user", content: "保留上面的错误并继续", timestamp: 4 },
   );
   const inline = compileChatGptWebPrompt(parsed, capabilities);
-  const file = compile(parsed);
+  const file = compileTriple(parsed);
   expect(file.contextFile!.text).toBe(inline.text.split("<codex_context_json>\n")[1]!.split("\n</codex_context_json>")[0]);
   expect(file.text).toContain("codex_tool_calls");
   expect(file.text).toContain("cannot be read completely");
@@ -64,9 +77,9 @@ test("Unicode and JSON escaping count toward the same threshold without changing
   for (const content of ["中".repeat(11_000), "`".repeat(6_000), "\\".repeat(17_000)]) {
     const parsed = request(content);
     expect(content.length).toBeLessThan(32 * 1024);
-    const file = compile(parsed);
+    const file = compileTriple(parsed);
     expect(file.contextFile).toBeDefined();
     expect(JSON.parse(file.contextFile!.text).messages[0].content).toBe(content);
-    expect(compileChatGptWebPrompt(parsed, { ...capabilities, experimentalContextFiles: true, experimentalContextTripleBudget: true }, undefined, options)).toEqual(file);
+    expect(compile(parsed).contextFile).toBeUndefined();
   }
 });
