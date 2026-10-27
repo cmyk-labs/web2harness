@@ -55,7 +55,7 @@ async function previousInstall(f) {
   return preparePackagedRuntime(f.runtimeOptions);
 }
 
-test("shortcut migration precedes file replacement and survives a failed migration through rollback", async t => {
+test("legacy shortcuts migrate before file replacement, once, and a failed migration rolls back unmigrated", async t => {
   const f = fixture(t); await previousInstall(f);
   const progress = [], icons = [];
   f.options.shortcutIconSource = path.resolve(__dirname, "../../../assets/brand/icon.ico");
@@ -74,15 +74,24 @@ test("shortcut migration precedes file replacement and survives a failed migrati
   for (const name of ["saving-application", "updating-shortcuts", "replacing-application", "deploying-runtime", "finishing-installation"]) {
     assert.ok(progress.some(event => event.stage === name && event.status === "completed" && event.elapsedMs >= 0));
   }
+  // Shortcuts on the stored icon already survive file replacement; only commit updates them.
+  await beginInstall(f.options, f.services);
+  assert.equal(icons.length, 2);
+  await commitInstall(f.options, f.services);
+  assert.equal(icons.length, 3);
+  // An installation set up before icons were stored still migrates first.
+  fs.rmSync(icons[0]);
   f.resetRegistration();
   f.services.setShortcutIcons = () => { throw new Error("fixture shortcut failure"); };
   await assert.rejects(beginInstall(f.options, f.services), /fixture shortcut failure/);
   assert.equal(JSON.parse(fs.readFileSync(locations(f.options).journal)).status, "prepared");
   assert.ok(progress.some(event => event.stage === "updating-shortcuts" && event.status === "failed"));
+  assert.equal(fs.existsSync(icons[0]), true);
   await rollbackInstall(f.options, f.services);
   assert.equal(f.registration(), "old-registration");
   assert.equal(fs.existsSync(locations(f.options).transaction), false);
-  assert.equal(fs.existsSync(icons[0]), true);
+  // The restored shortcuts predate the icon, so the next setup must migrate them again.
+  assert.equal(fs.existsSync(icons[0]), false);
 });
 
 test("installer prepares a fresh runtime before first startup, without editing Codex", async t => {
@@ -143,24 +152,59 @@ test("failed runtime preparation restores old program, runtime, receipt and regi
   assert.equal(checkPackagedRuntimeReady(f.runtimeOptions), installed);
 });
 
-test("rerunning the same installer repairs file-set or size damage; content-only damage needs diagnostics first", async t => {
+test("rerunning the same installer rebuilds the runtime from its payload", async t => {
   const f = fixture(t); const installed = await previousInstall(f);
   const dependency = path.join(installed, "app/node_modules/fixture/index.js");
-  fs.writeFileSync(dependency, "BROKEN");
+  // Same-size content damage passes startup and the size check of an installed runtime.
+  fs.writeFileSync(dependency, "BAD");
   assert.equal(checkPackagedRuntimeReady(f.runtimeOptions), installed);
   await beginInstall(f.options, f.services);
+  assert.equal(fs.existsSync(installed), false);
   await commitInstall(f.options, f.services);
   assert.equal(fs.readFileSync(dependency, "utf8"), "old");
-  // Same-size content damage passes setup's size check while the receipt is valid.
-  fs.writeFileSync(dependency, "BAD");
-  await beginInstall(f.options, f.services);
+  assert.equal(checkPackagedRuntimeReady(f.runtimeOptions), installed);
+});
+
+test("a runtime that cannot move is saved by copy and reused only through a valid receipt", async t => {
+  const f = fixture(t); const installed = await previousInstall(f);
+  const dependency = path.join(installed, "app/node_modules/fixture/index.js");
+  const rename = fs.renameSync;
+  const busy = async () => {
+    fs.renameSync = (from, to) => {
+      if (path.resolve(String(from)) === installed) throw Object.assign(new Error("fixture busy runtime"), { code: "EBUSY" });
+      return rename(from, to);
+    };
+    try { await beginInstall(f.options, f.services); } finally { fs.renameSync = rename; }
+  };
+  fs.writeFileSync(dependency, "BROKEN");
+  await busy();
+  assert.equal(fs.readFileSync(dependency, "utf8"), "BROKEN");
   await commitInstall(f.options, f.services);
+  assert.equal(fs.readFileSync(dependency, "utf8"), "old");
+  // Same-size content damage passes the size check while the receipt is valid.
+  fs.writeFileSync(dependency, "BAD");
+  await busy(); await commitInstall(f.options, f.services);
   assert.equal(fs.readFileSync(dependency, "utf8"), "BAD");
   // Full diagnostics remove the receipt after finding it; the next setup rebuilds the runtime.
   fs.rmSync(`${installed}.verified.json`);
-  await beginInstall(f.options, f.services);
-  await commitInstall(f.options, f.services);
+  await busy(); await commitInstall(f.options, f.services);
   assert.equal(fs.readFileSync(dependency, "utf8"), "old");
+});
+
+test("setup that fails after saving the runtime returns it before discarding the transaction", async t => {
+  const f = fixture(t); const installed = await previousInstall(f);
+  const journal = locations(f.options).journal, write = fs.writeFileSync;
+  fs.writeFileSync = (file, content, ...rest) => {
+    if (String(file).startsWith(`${journal}.tmp-`) && String(content).includes("\"status\":\"prepared\"")) {
+      throw new Error("fixture journal failure");
+    }
+    return write(file, content, ...rest);
+  };
+  try { await assert.rejects(beginInstall(f.options, f.services), /fixture journal failure/); }
+  finally { fs.writeFileSync = write; }
+  assert.equal(fs.existsSync(locations(f.options).transaction), false);
+  assert.equal(fs.readFileSync(path.join(installed, "app/cli.js"), "utf8"), "old");
+  assert.equal(checkPackagedRuntimeReady(f.runtimeOptions), installed);
 });
 
 test("corrupt recovery metadata stops recovery before program file removal", async t => {

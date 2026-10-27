@@ -30,6 +30,30 @@ async function updateIcons(options, services) {
   });
 }
 
+// A completed setup leaves the standard shortcuts on an icon stored outside the application
+// directory (uninstall removes it). Then they already survive file replacement, and the
+// pre-replacement migration (a ~2 s PowerShell run) is needed only for older installations.
+// Rollback of a migration removes the icons it staged, so a stored icon means migrated shortcuts.
+const STAGED_ICON = /^shortcut-[a-f0-9]{64}\.ico$/;
+
+function stagedIcons(options) {
+  const directory = recordPaths(options.appData, options.installRoot).directory;
+  return fs.existsSync(directory) ? fs.readdirSync(directory).filter(name => STAGED_ICON.test(name))
+    .map(name => path.join(directory, name)) : [];
+}
+
+// A same-volume rename saves the target-version runtime atomically, independent of its size,
+// and commit then deploys it again from the payload. Across volumes, or while a Codex hook
+// holds a runtime file open, the runtime stays in place and only a copy is saved, so a failed
+// copy never leaves a partly moved runtime behind.
+function saveRuntime(from, to) {
+  try { fs.renameSync(from, to); }
+  catch (error) {
+    if (!["EXDEV", "EPERM", "EBUSY", "EACCES"].includes(error?.code)) throw error;
+    fs.cpSync(from, to, { recursive: true, force: false, errorOnExist: true });
+  }
+}
+
 function locations(options) {
   const record = recordPaths(options.appData, options.installRoot);
   const transaction = path.join(record.directory, "setup-transaction");
@@ -92,7 +116,8 @@ function loadTransaction(options) {
   validateRecord(journal.record, options);
   if (journal.status === "prepared" && (!Array.isArray(journal.metadata) || journal.metadata.length !== 5
     || journal.metadata.some(value => value !== null && (typeof value !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)))
-    || typeof journal.hadApplication !== "boolean" || typeof journal.hadRuntime !== "boolean")) {
+    || typeof journal.hadApplication !== "boolean" || typeof journal.hadRuntime !== "boolean"
+    || !["boolean", "undefined"].includes(typeof journal.shortcutsMigrated))) {
     throw new Error("Invalid setup recovery snapshots");
   }
   if (journal.ownerPid !== options.ownerPid && processRunning(journal.ownerPid)) throw new Error("Another setup is running");
@@ -112,6 +137,7 @@ function restoreDirectory(target, backup, existed) {
   inspectTree(target);
   if (existed && !fs.existsSync(backup)) throw new Error(`Setup recovery copy is missing: ${backup}`);
   fs.rmSync(target, { recursive: true, force: true });
+  // Copy, never move: a recovery that fails part way must find every recovery copy on retry.
   if (existed) { inspectTree(backup); fs.cpSync(backup, target, { recursive: true, errorOnExist: true, force: false }); }
 }
 
@@ -133,6 +159,10 @@ async function rollbackInstall(options, services) {
       restoreDirectory(runtimeRoot(journal), path.join(paths.transaction, "runtime"), journal.hadRuntime);
       metadataPaths(journal, paths).forEach((file, index) => restoreFile(file, journal.metadata[index]));
       await services.restoreRegistration(paths.registration);
+      // Restored shortcuts predate this setup's icons. Journals of older setups omit the flag.
+      if (journal.shortcutsMigrated === false) {
+        for (const icon of stagedIcons(options)) { assertPlainPath(icon); fs.rmSync(icon, { force: true }); }
+      }
     });
   }
   discardTransaction(paths);
@@ -168,24 +198,33 @@ async function beginInstall(options, services) {
     journal.metadata = metadataPaths(journal, paths).map(snapshotFile);
     journal.hadApplication = fs.existsSync(options.installRoot);
     journal.hadRuntime = fs.existsSync(runtimeRoot(journal));
-    for (const [target, name, exists] of [[options.installRoot, "application", journal.hadApplication],
-      [runtimeRoot(journal), "runtime", journal.hadRuntime]]) {
-      if (!exists) continue;
-      await stage(services, `saving-${name}`, () => {
-        inspectTree(target);
-        fs.cpSync(target, path.join(paths.transaction, name), { recursive: true, force: false, errorOnExist: true });
-      });
-    }
+    journal.shortcutsMigrated = stagedIcons(options).length > 0;
+    // The application directory stays in place: NSIS runs the previous version's uninstaller
+    // from it before extracting the new files, so its recovery copy must be a copy.
+    if (journal.hadApplication) await stage(services, "saving-application", () => {
+      inspectTree(options.installRoot);
+      fs.cpSync(options.installRoot, path.join(paths.transaction, "application"), { recursive: true, force: false, errorOnExist: true });
+    });
+    // The runtime is stopped and nothing reads the target-version runtime before commit.
+    if (journal.hadRuntime) await stage(services, "saving-runtime", () => {
+      inspectTree(runtimeRoot(journal));
+      saveRuntime(runtimeRoot(journal), path.join(paths.transaction, "runtime"));
+    });
     journal.status = "prepared";
     save(paths, journal);
   } catch (error) {
-    // No NSIS file replacement has started while begin is still running.
+    // No NSIS file replacement has started while begin is still running; only a runtime
+    // renamed into the transaction must return before the transaction is discarded.
+    const savedRuntime = path.join(paths.transaction, "runtime");
+    if (journal.hadRuntime && fs.existsSync(savedRuntime) && !fs.existsSync(runtimeRoot(journal))) {
+      fs.renameSync(savedRuntime, runtimeRoot(journal));
+    }
     discardTransaction(paths);
     throw error;
   }
   // From this point registration may change; retain the prepared journal on failure
   // so NSIS can restore the original shortcuts along with the application.
-  await updateIcons(options, services);
+  if (!journal.shortcutsMigrated) await updateIcons(options, services);
   journal.replacementStartedAt = Date.now();
   save(paths, journal);
   services.onProgress?.({ stage: "replacing-application", status: "running", elapsedMs: 0 });
