@@ -238,8 +238,16 @@ class RequestScheduler {
     if (!this.sendOwner || this.sendOwner.id !== id || this.sendOwner.lease !== lease || this.sendOwner.permit !== permit) {
       throw schedulingError("send_permit_invalid", "Send permit is stale or unavailable");
     }
-    if (!["confirmed", "not-sent", "unknown"].includes(outcome)) throw new Error("Invalid send outcome");
+    if (!["confirmed", "staged", "not-sent", "unknown"].includes(outcome)) throw new Error("Invalid send outcome");
+    if (outcome === "staged" && job.state !== "preparing") throw new Error("Only a preparing task can send a context stage");
     this.sendOwner = null;
+    if (outcome === "staged") {
+      // An accepted context stage: the task's own message still follows under its own permit.
+      delete job.sendProgress;
+      this.lastSendAt = this.monotonicNow();
+      this.event("queue.send_staged", job);
+      return;
+    }
     job.sendProgress = outcome;
     if (outcome !== "not-sent") this.lastSendAt = this.monotonicNow();
     if (outcome === "confirmed") job.sendConfirmedAt = this.now();

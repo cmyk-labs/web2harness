@@ -236,7 +236,7 @@ export class StandaloneRequestQueue implements RequestQueueTransport {
   request<T>(action: string, body: unknown, peer?: StandaloneQueuePeer): Promise<T> { return this.serial(async () => {
     if (this.closed || !body || typeof body !== "object") throw failure("queue_unavailable", "Standalone queue is unavailable");
     const input = body as QueueTicket & { job: QueueInput; pid: number; traceId: string; phase: QueuePhase; progress: QueueSendProgress;
-      permit: string; outcome: Outcome | "confirmed" | "not-sent" | "unknown"; reason?: string; resourcesReleased?: boolean; remote?: McpQueueOutcome; delivery: NativeDeliveryUpdate; isolation?: unknown };
+      permit: string; outcome: Outcome | "confirmed" | "staged" | "not-sent" | "unknown"; reason?: string; resourcesReleased?: boolean; remote?: McpQueueOutcome; delivery: NativeDeliveryUpdate; isolation?: unknown };
     let result: unknown;
     if (action === "cancel-client" && peer) {
       for (const [id, owner] of this.tickets) if (owner.clientId === peer.clientId && owner.pid === peer.pid) this.core.cancel(id);
@@ -282,7 +282,7 @@ export class StandaloneRequestQueue implements RequestQueueTransport {
           return !peer && proof.helperPid === process.pid && !proof.surfaceId
             && guards?.size === 1 && [...guards].filter(released => !released()).length === 1;
         });
-        this.core.endSend(input.id, lease, input.permit, input.outcome as "confirmed" | "not-sent" | "unknown", isolated ? "task" : undefined);
+        this.core.endSend(input.id, lease, input.permit, input.outcome as "confirmed" | "staged" | "not-sent" | "unknown", isolated ? "task" : undefined);
         this.pendingSend = false;
         if (input.outcome !== "not-sent") { this.lastSendAt = Date.now(); this.lastSendMonotonic = performance.now(); }
         result = { acknowledged: true };

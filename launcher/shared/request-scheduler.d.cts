@@ -96,7 +96,7 @@ export class RequestScheduler {
   setSendProgress(id: string, lease: string, progress: QueueSendProgress): QueueRecord;
   setNativeDelivery(id: string, lease: string, update: NativeDeliveryUpdate): QueueRecord;
   beginSend(id: string, lease: string): { allowed: true; permit: string } | { allowed: false; reason: string; retryAfterMs?: number };
-  endSend(id: string, lease: string, permit: string, outcome: "confirmed" | "not-sent" | "unknown", failureScope?: "task"): void;
+  endSend(id: string, lease: string, permit: string, outcome: "confirmed" | "staged" | "not-sent" | "unknown", failureScope?: "task"): void;
   cancel(id: string): QueueRecord | null;
   settle(id: string, lease: string, outcome: "succeeded" | "failed" | "cancelled", reason?: string, remote?: McpQueueOutcome): QueueRecord;
   mcpStatus(): McpQueueStatus[];

@@ -342,3 +342,28 @@ test("settings validate the complete object and do not silently clamp invalid in
   assert.throws(() => validateRequestScheduling({ ...DEFAULT_REQUEST_SCHEDULING, other: true }));
   assert.deepEqual(validateRequestScheduling(DEFAULT_REQUEST_SCHEDULING), DEFAULT_REQUEST_SCHEDULING);
 });
+
+test("an accepted context stage keeps the task preparing for its own send under the global interval", () => {
+  const f = fixture({ maxConcurrent: 2, minSendIntervalSeconds: 1 });
+  f.add("staged"); f.add("sibling");
+  const lease = f.scheduler.lease("staged");
+  f.scheduler.setSendProgress("staged", lease, "sending");
+  const stage = f.scheduler.beginSend("staged", lease).permit;
+  f.scheduler.endSend("staged", lease, stage, "staged");
+  assert.equal(f.scheduler.get("staged").state, "preparing");
+  assert.equal(f.scheduler.get("staged").sendProgress, undefined);
+  assert.ok(f.events.some(event => event.name === "queue.send_staged"));
+  // The next stage reports progress again and waits for the shared interval like any send.
+  f.scheduler.setSendProgress("staged", lease, "preflight");
+  assert.equal(f.scheduler.beginSend("sibling", f.scheduler.lease("sibling")).reason, "send_interval");
+  assert.equal(f.scheduler.beginSend("staged", lease).reason, "send_interval");
+  f.advance(1000);
+  const final = f.scheduler.beginSend("staged", lease).permit;
+  f.scheduler.endSend("staged", lease, final, "confirmed");
+  assert.equal(f.scheduler.get("staged").sendProgress, "confirmed");
+  f.scheduler.setPhase("staged", lease, "running");
+  const late = (() => { f.advance(1000); return f.scheduler.beginSend("staged", lease).permit; })();
+  assert.throws(() => f.scheduler.endSend("staged", lease, late, "staged"), /Only a preparing task/);
+  // A rejected stage outcome leaves the permit with its owner to settle normally.
+  f.scheduler.endSend("staged", lease, late, "confirmed");
+});
