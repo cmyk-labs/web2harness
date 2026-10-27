@@ -370,6 +370,8 @@ The web-safe budget keeps the complete task within one browser message, so a new
 
 Usable capacity is 95% of the window. Compaction is more frequent than with the standard budget and keeps fewer details; long tasks that need more retained history can select the standard or triple budget and accept that ChatGPT may lose earlier content.
 
+A retained browser conversation grows faster than Codex history: every appended round repeats the instructions, tool catalog and bridge protocol, and the conversation also keeps the visible replies. Under the web-safe budget the adapter estimates that accumulated size from what each round actually sent, including the platform reserve. When the next appended round would exceed the auto-compaction threshold, the request starts a new conversation with the complete current context instead of appending. The superseded page is released through the normal admission path. This replacement is not compaction: Codex history, tools, approvals and native compaction are unchanged. The estimate is process-local and is not kept across a daemon restart, which already sends complete context. Standard, triple, Luna and manual (Zero Risk) profiles keep appending to a retained conversation until Codex compacts.
+
 <a id="standard-context-budgets"></a>
 
 ### Standard catalog budgets

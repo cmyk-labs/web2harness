@@ -209,6 +209,78 @@ test("retained context appends only a verified completed prefix and rebuilds on 
 });
 
 
+describe("retained conversation budget", () => {
+  const input = [{ role: "developer", content: "keep exact rule" }, { role: "user", content: "first" }];
+  const suffix = [{ type: "function_call", name: "sleep", namespace: "clock", call_id: "call-sleep", arguments: '{"duration_ms":1}' }, { type: "function_call_output", call_id: "call-sleep", output: "ok" }];
+  const later = [{ type: "function_call", name: "sleep", namespace: "clock", call_id: "call-later", arguments: '{"duration_ms":2}' }, { type: "function_call_output", call_id: "call-later", output: "ok" }];
+  const request = (ns: string, items: unknown[]) => parseRequest({
+    model, instructions: "original", input: items, tools,
+    client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_id: ns, turn_id: "turn-1" }) },
+  });
+  const budget = { maxConversationTokens: 20_000 };
+  // About 16k tokens: a visible answer stays in the browser conversation but not in Codex history.
+  const longAnswer = "alpha ".repeat(16_000);
+  const twoRounds = (ns: string, secondAnswer: string) => {
+    const first = request(ns, input);
+    const key = chatGptConversationKey(first, ns, budget)!;
+    expect(key).toBe(chatGptConversationKey(first, ns)!);
+    rememberRetainedConversationSource(first, ns, key, { answer: "ok" });
+    const second = request(ns, [...input, ...suffix]);
+    expect(chatGptConversationKey(second, ns, budget)).toBe(key);
+    rememberRetainedConversationSource(second, ns, key, { answer: secondAnswer });
+    return { key, third: request(ns, [...input, ...suffix, ...later]) };
+  };
+
+  test("continues a conversation whose next round fits the budget", () => {
+    const ns = "budget-short-answers";
+    const { key, third } = twoRounds(ns, "ok");
+    expect(chatGptConversationKey(third, ns, budget)).toBe(key);
+  });
+
+  test("starts a new conversation with the complete context before an appended round exceeds the budget", () => {
+    const ns = "budget-long-answers";
+    const { key, third } = twoRounds(ns, longAnswer);
+    const rotated = chatGptConversationKey(third, ns, budget)!;
+    expect(rotated).not.toBe(key);
+    // Deterministic, so a reconnect of the same request rejoins the same new conversation.
+    expect(chatGptConversationKey(third, ns, budget)).toBe(rotated);
+    expect(chatGptConversationKey(third, ns)).toBe(key);
+    expect(retainedConversationResumeRequest(third, key)).not.toBe(third);
+    expect(retainedConversationResumeRequest(third, rotated)).toBe(third);
+    rememberRetainedConversationSource(third, ns, rotated, { answer: "ok" });
+    // The new conversation holds only the complete context, so later rounds append to it again.
+    const fourth = request(ns, [...input, ...suffix, ...later, { role: "user", content: "continue" }]);
+    expect(chatGptConversationKey(fourth, ns, budget)).toBe(rotated);
+    const resume = retainedConversationResumeRequest(fourth, rotated)!;
+    expect(envelope(compileChatGptWebPrompt(resume, capabilities)).transport_context).toEqual({ mode: "append", prefix_items: 6 });
+  });
+
+  test("counts a complete resend when the browser could not reuse the retained page", () => {
+    const resent = (ns: string, reused: boolean) => {
+      const first = request(ns, input);
+      const key = chatGptConversationKey(first, ns)!;
+      rememberRetainedConversationSource(first, ns, key, { answer: longAnswer });
+      rememberRetainedConversationSource(request(ns, [...input, ...suffix]), ns, key, { answer: "ok", reused });
+      return chatGptConversationKey(request(ns, [...input, ...suffix, ...later]), ns, budget) === key;
+    };
+    // A lost page takes the long answer with it; the new page holds the complete context only.
+    expect(resent("budget-not-reused", false)).toBe(true);
+    expect(resent("budget-reused", true)).toBe(false);
+  });
+
+  test("repeats the measured instructions, tools and protocol of each appended round", () => {
+    const appended = (ns: string, sentTokens?: number) => {
+      const first = request(ns, input);
+      const key = chatGptConversationKey(first, ns)!;
+      rememberRetainedConversationSource(first, ns, key, { answer: "ok", ...(sentTokens ? { sentTokens } : {}) });
+      return chatGptConversationKey(request(ns, [...input, ...suffix]), ns, budget) === key;
+    };
+    expect(appended("budget-items-only")).toBe(true);
+    // Sent once and expected again with the next round: 8,192 + 2 x 7,000 exceeds 20,000.
+    expect(appended("budget-sent-overhead", 7_000)).toBe(false);
+  });
+});
+
 test("bridge framing follows original context without inserting a task summary", () => {
   const compiled = compile({ instructions: "original policy", input: [{ role: "user", content: "original task" }] });
   const contextStart = compiled.text.indexOf("<codex_context_json>");

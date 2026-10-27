@@ -13,7 +13,7 @@ import { buildResponseJSON } from "../../../src/responses/json";
 import { ChatGptWebAdapterError, chatGptStoppedThinkingError, chatGptResponseFailure } from "../../../src/adapters/chatgpt-web/adapter-error";
 import { ChatGptCompletionTracker, chatGptImageFilePayloads, chatGptPromptFilePayloads, chatGptTurnIsComplete } from "../../../src/adapters/chatgpt-web/browser/browser-worker";
 import { ChatGptBrowserWorker, type BrowserTurn } from "../../../src/adapters/chatgpt-web/browser/browser-worker";
-import { chatGptConversationKey } from "../../../src/adapters/chatgpt-web/conversation/conversation-key";
+import { chatGptConversationKey, rememberRetainedConversationSource } from "../../../src/adapters/chatgpt-web/conversation/conversation-key";
 import { CHATGPT_TURN_REVISION_CONFLICT_MESSAGE, extractChatGptTurnEnvironment, extractChatGptTurnIdentity, extractChatGptTurnUserRevision, priorChatGptAbortedTurnIds } from "../../../src/adapters/chatgpt-web/prompt/environment";
 import { CHATGPT_WEB_ADAPTER_HEARTBEAT_MS, chatGptWebExecutionNamespace, chatGptWebTraceId, createChatGptWebAdapter } from "../../../src/adapters/chatgpt-web/adapter";
 import { chatGptHtmlToMarkdown, ChatGptMarkdownBuffer } from "../../../src/adapters/chatgpt-web/markdown";
@@ -438,6 +438,72 @@ describe("ChatGPT outer-native harness v4", () => {
       expect(old.conversationKey()).toBeUndefined();
       expect(sessions.find("old-request")).toBe(old);
       expect(old.settledOutcome()).toEqual({ type: "final", answer: "old tool reply" });
+    } finally {
+      admission.mockRestore();
+      sessions.clear();
+    }
+  });
+
+  test.each(["web", "standard"] as const)("%s budget admission decides whether an outgrown conversation is replaced", async budget => {
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web",
+      baseUrl: `browser://conversation-budget-${budget}`,
+      chatgptWeb: {
+        ...toolCapabilities,
+        localToolsEnabled: false,
+        nativeToolsEnabled: true,
+        contextBudget: budget,
+        browserHost: "launcher",
+        browserHostDescriptorPath: join(tempRoot, `conversation-budget-${budget}.json`),
+        runtimeParameters: DEFAULT_RUNTIME_PARAMETERS,
+        brokerSocketPath: brokerTestEndpoint(`conversation-budget-${budget}-${process.pid}`),
+      },
+    };
+    const request = parseRequest({
+      model: CHATGPT_WEB_MODEL_ID, reasoning: { effort: "high" }, stream: true,
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_id: "thread_budget", turn_id: "turn_budget" }) },
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: environmentXml }], internal_chat_message_metadata_passthrough: { turn_id: "turn_budget" } },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "Inspect the project" }], internal_chat_message_metadata_passthrough: { turn_id: "turn_budget" } },
+      ],
+    });
+    const namespace = chatGptWebExecutionNamespace(provider);
+    const outgrown = chatGptConversationKey(request, namespace)!;
+    // The previous visible answer alone exceeds the web-safe compaction threshold.
+    rememberRetainedConversationSource(request, namespace, outgrown, { answer: "alpha ".repeat(100_000) });
+    const sessions = new ChatGptTurnSessions();
+    const owner = `${namespace}:${chatGptThreadOwnershipKey(request)}`;
+    let released = 0;
+    const old = sessions.getOrCreate("old-request", () => ({
+      mode: "read-only", browser: Promise.resolve("old tool reply"),
+      physicalSettlement: Promise.resolve(), conversationKey: outgrown,
+      trace: new ChatGptTraceFeed(), text: new ChatGptTextFeed(), cancel() {},
+      releaseRetainedTurn: async () => { released += 1; },
+    }), "old-trace", owner);
+    await old.physicalSettlement;
+    let admittedKey: string | undefined;
+    const admission = spyOn(chatGptTurnSessions, "getOrCreateAfterOwnerRetirement").mockImplementation(
+      (key, ownerKey, _start, ...rest) => {
+        admittedKey = rest.at(-1) && (rest.at(-1) as { key?: string }).key;
+        return sessions.getOrCreateAfterOwnerRetirement(key, ownerKey, () => {
+          throw new Error("retention admission observed");
+        }, ...rest);
+      },
+    );
+    try {
+      await expect(createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers() }, () => {}))
+        .rejects.toThrow("retention admission observed");
+      expect(admission).toHaveBeenCalledTimes(1);
+      if (budget === "web") {
+        expect(admittedKey).toMatch(/^[a-f0-9]{64}$/);
+        expect(admittedKey).not.toBe(outgrown);
+        expect(released).toBe(1);
+        expect(old.conversationKey()).toBeUndefined();
+      } else {
+        expect(admittedKey).toBe(outgrown);
+        expect(released).toBe(0);
+        expect(old.conversationKey()).toBe(outgrown);
+      }
     } finally {
       admission.mockRestore();
       sessions.clear();

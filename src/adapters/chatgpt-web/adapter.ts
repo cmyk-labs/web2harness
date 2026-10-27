@@ -12,7 +12,7 @@ import { LicenseError } from "../../licensing/schema";
 import { createHash, randomBytes } from "node:crypto";
 import { mcpScope } from "../../../launcher/shared/mcp-scope.cjs";
 import { resolve, dirname, join } from "node:path";
-import { isChatGptWebZeroRiskBackendModel } from "../../models/chatgpt-web-models";
+import { CHATGPT_WEB_PLATFORM_RESERVE_TOKENS, isChatGptWebZeroRiskBackendModel, resolveChatGptWebContextLimits } from "../../models/chatgpt-web-models";
 import { defaultBrokerEndpoint, expandUserPath, resolveBrokerEndpoint } from "../../config";
 import {
   cancelLauncherManualTurn,
@@ -36,7 +36,7 @@ import { parseDataUrl } from "../image";
 import { ChatGptWebAdapterError } from "./adapter-error";
 import { ChatGptBrowserWorker } from "./browser/browser-worker";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity, priorChatGptAbortedTurnIds } from "./prompt/environment";
-import { CHATGPT_WEB_LUNA_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
+import { CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities, type ChatGptWebModelMode } from "./model";
 import { handoffProtocol } from "../../../launcher/shared/handoff-protocol.cjs";
 import { isContextBudget } from "../../../launcher/shared/context-budget-values";
 import { nativeToolCorrections } from "./tools/native-tool-corrections";
@@ -45,7 +45,8 @@ import {
   nativeToolCallIssueDiagnostics,
   type NativeToolCall,
 } from "./tools/native-tool-call-block";
-import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt } from "./prompt/compile";
+import { chatGptReadOnlyContextWarning, compileChatGptWebPrompt, type CompiledChatGptWebPrompt } from "./prompt/compile";
+import { estimateCompiledChatGptWebInputTokens } from "./prompt/input-tokens";
 import { createChatGptStructuredOutputValidator } from "./output-validation";
 import { chatGptWebTurnRetryPolicy } from "./retry-policy";
 import { withLauncherRuntimeParameters } from "../../browser/runtime-parameters";
@@ -468,6 +469,23 @@ export function createChatGptWebAdapter(
       : undefined,
   );
 
+  /**
+   * The retained browser conversation for a tool-capable round. Under the web-safe budget a
+   * conversation is replaced before appended rounds outgrow its compaction threshold.
+   */
+  const retainedConversationKey = (
+    parsed: CodexParsedRequest,
+    mode: Pick<ChatGptWebModelMode, "localTools" | "nativeTools"> & Partial<Pick<ChatGptWebModelMode, "effort">>,
+    turnCapabilities: ChatGptWebCapabilities,
+  ): string | undefined => {
+    if (parsed._compactionRequest || freshConversationPerTurn || parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID
+      || !(mode.localTools || mode.nativeTools) || !retainedLauncherDescriptor) return undefined;
+    const maxConversationTokens = parsed.modelId === CHATGPT_WEB_MODEL_ID && mode.effort
+      && turnCapabilities.contextBudget === "web" && turnCapabilities.experimentalContextTripleBudget !== true
+      ? resolveChatGptWebContextLimits(parsed.modelId, mode.effort, turnCapabilities).autoCompactTokenLimit
+      : undefined;
+    return chatGptConversationKey(parsed, executionNamespace, { maxConversationTokens });
+  };
   const startRuntime = (
     parsed: CodexParsedRequest,
     environment: ReturnType<typeof extractChatGptTurnEnvironment> | undefined,
@@ -488,13 +506,7 @@ export function createChatGptWebAdapter(
       : resolveChatGptWebModelMode(parsed.modelId, parsed.options.reasoning, turnCapabilities);
     const savedChat = !manualRequest && provider.chatgptWeb?.useSavedChats === true
       && retainedLauncherDescriptor ? savedChatTask(parsed) : undefined;
-    let conversationKey = !parsed._compactionRequest
-      && !freshConversationPerTurn
-      && parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID
-      && (mode.localTools || mode.nativeTools)
-      && retainedLauncherDescriptor
-      ? chatGptConversationKey(parsed, executionNamespace)
-      : undefined;
+    let conversationKey = retainedConversationKey(parsed, mode, turnCapabilities);
     const resumeInput = conversationKey
       ? retainedConversationResumeRequest(parsed, conversationKey)
       : undefined;
@@ -552,7 +564,12 @@ export function createChatGptWebAdapter(
         ...(experimentalContextFiles && !mode.localTools ? { stagedContext: true } : {}),
       };
     };
-    const finalizeBrowserReply = (browser: Promise<string>): Promise<string> => browser.then(async answer => {
+    // Estimated size of the last prepared prompt, which is the one the browser sent.
+    let sentPromptTokens: number | undefined;
+    const recordSentPrompt = (compiled: CompiledChatGptWebPrompt): void => {
+      if (conversationKey) sentPromptTokens = estimateCompiledChatGptWebInputTokens(compiled, parsed.modelId) - CHATGPT_WEB_PLATFORM_RESERVE_TOKENS;
+    };
+    const finalizeBrowserReply = (browser: Promise<string>, reused?: () => boolean | undefined): Promise<string> => browser.then(async answer => {
       if (mode.nativeTools && releaseRetainedConversation && !parsed._compactionRequest) {
         const reply = parseNativeToolCallReply(answer, parsed.context.tools ?? []);
         try { validateToolCallBatch(parsed, reply.calls.map(nativeBrokerRequest)); }
@@ -564,7 +581,9 @@ export function createChatGptWebAdapter(
           return answer;
         }
       }
-      if (conversationKey) rememberRetainedConversationSource(parsed, executionNamespace, conversationKey);
+      if (conversationKey) {
+        rememberRetainedConversationSource(parsed, executionNamespace, conversationKey, { answer, reused: reused?.(), sentTokens: sentPromptTokens });
+      }
       return answer;
     });
     const browserAbort = new AbortController();
@@ -813,6 +832,7 @@ export function createChatGptWebAdapter(
           ...compileOptionsFor(), ...(resyncEnabled ? { contextResyncId: resyncId } : {}),
         });
         preparedBeyondMessage = compiled.contextFile !== undefined || compiled.stages !== undefined;
+        recordSentPrompt(compiled);
         return { ...compiled, release: () => {} };
       };
       // Resending a complete context that the model could not read cannot help. A context beyond one
@@ -892,7 +912,7 @@ export function createChatGptWebAdapter(
             }
             text.push(answer);
           }
-          return finalizeBrowserReply(Promise.resolve(answer));
+          return finalizeBrowserReply(Promise.resolve(answer), () => attemptReused);
         }
       };
       const browserTurn = cancellableBrowserTurn(nativeDelivery.run(runBrowser).catch(async error => {
@@ -947,6 +967,7 @@ export function createChatGptWebAdapter(
           tokenSettled = true;
           token.resolve(turnToken);
         }
+        recordSentPrompt(compiled);
         return { ...compiled, release: () => {} };
       } catch (error) {
         await broker.revoke(turnToken);
@@ -954,6 +975,7 @@ export function createChatGptWebAdapter(
         throw error;
       }
     };
+    let preparedReused: boolean | undefined;
     const browserTurn = cancellableBrowserTurn(trackBrowserOwner(finalizeBrowserReply(worker.run({
       traceId,
       scheduling,
@@ -971,6 +993,7 @@ export function createChatGptWebAdapter(
       abortSignal: browserAbort.signal,
       ...(parsed._compactionRequest ? { compaction: true } : {}),
       ...submissionLifecycle,
+      onPreparedSelected: reused => { preparedReused = reused; },
       onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
       onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
       onTextDelta: delta => text.push(delta),
@@ -995,7 +1018,7 @@ export function createChatGptWebAdapter(
       // worker.run resolves after owned browser cleanup (including the queue receipt).
       handoff.result = await broker.deliverHandoff(await token.promise);
       return answer;
-    }))), browserAbort, compactionStages);
+    }), () => preparedReused)), browserAbort, compactionStages);
     void browserTurn.browser.catch(error => {
       if (!tokenSettled) {
         tokenSettled = true;
@@ -1380,6 +1403,11 @@ export function createChatGptWebAdapter(
           chatGptTurnSessions.retireAbortedOwnerTurns(ownerKey, abortedTurnIds, executionKey);
         }
         const traceId = chatGptWebTraceId(provider, parsed);
+        // A different key retires the owner's previous page before this round starts.
+        const nextConversationKey = retainedConversationKey(parsed, mode, turnCapabilities);
+        if (nextConversationKey && nextConversationKey !== chatGptConversationKey(parsed, executionNamespace)) {
+          diagnosticEvent("info", "browser.conversation_budget_rotated", { traceId });
+        }
         const nativeToolCallCorrection = nativeToolsTurn
           ? nativeToolCorrections.peek(retryKey)
           : undefined;
@@ -1396,11 +1424,7 @@ export function createChatGptWebAdapter(
           nativeTurnId,
           nativeIdentity.threadId,
           chatGptInstructionLineage(parsed),
-          mode.localTools || mode.nativeTools ? {
-            key: !parsed._compactionRequest && !freshConversationPerTurn
-              && parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID && retainedLauncherDescriptor
-              ? chatGptConversationKey(parsed, executionNamespace) : undefined,
-          } : undefined,
+          mode.localTools || mode.nativeTools ? { key: nextConversationKey } : undefined,
         );
         const roundKey = nativeRoundKey ?? chatGptTurnRoundKey(parsed);
         const publicTextEvidence = new ChatGptPublicTextEvidence(traceId, roundKey);
