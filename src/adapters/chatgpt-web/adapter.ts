@@ -542,6 +542,8 @@ export function createChatGptWebAdapter(
           ? { nativeToolCallCorrection: hooks.nativeToolCallCorrection }
           : {}),
         experimentalContextFiles,
+        // MCP Bridge attaches its connector to every message, so it keeps the context file.
+        ...(experimentalContextFiles && !mode.localTools ? { stagedContext: true } : {}),
       };
     };
     const finalizeBrowserReply = (browser: Promise<string>): Promise<string> => browser.then(async answer => {
@@ -798,13 +800,13 @@ export function createChatGptWebAdapter(
       const language = provider.chatgptWeb?.uiLanguage ?? "en";
       let resyncAttempted = false;
       let resyncId = randomBytes(24).toString("hex");
-      // Whether the last prepared prompt exceeded one browser message and left the inline transport.
+      // Whether the last prepared prompt exceeded one browser message (staged or attached as a file).
       let preparedBeyondMessage = false;
       const prepareWith = async (input: CodexParsedRequest) => {
         const compiled = compileChatGptWebPrompt(input, turnCapabilities, undefined, {
           ...compileOptionsFor(), ...(resyncEnabled ? { contextResyncId: resyncId } : {}),
         });
-        preparedBeyondMessage = compiled.contextFile !== undefined;
+        preparedBeyondMessage = compiled.contextFile !== undefined || compiled.stages !== undefined;
         return { ...compiled, release: () => {} };
       };
       // Resending a complete context that the model could not read cannot help. A context beyond one

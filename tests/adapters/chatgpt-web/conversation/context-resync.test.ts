@@ -80,7 +80,7 @@ async function fixture(replies: Reply[], language: "en" | "zh-CN" = "en", { repo
   } };
   const worker = ChatGptBrowserWorker.forProvider(provider);
   const original = worker.run;
-  const turns: BrowserTurn[] = [], envelopes: Record<string, any>[] = [], prompts: string[] = [];
+  const turns: BrowserTurn[] = [], envelopes: Record<string, any>[] = [], prompts: string[] = [], stageCounts: number[] = [];
   worker.run = turn => withQueuedRequest({ descriptorPath: queue, job: turn.scheduling!, traceId: turn.traceId, signal: turn.abortSignal,
     execute: async () => {
       turns.push(turn);
@@ -93,6 +93,7 @@ async function fixture(replies: Reply[], language: "en" | "zh-CN" = "en", { repo
       }
       const prepared = await (reportReuse ? reused ? turn.prepareResume! : turn.prepare : turn.prepareResume ?? turn.prepare)();
       prompts.push(prepared.text);
+      stageCounts.push(prepared.stages?.length ?? 0);
       envelopes.push(JSON.parse(prepared.contextFile?.text ?? prepared.text.split("<codex_context_json>\n")[1]!.split("\n</codex_context_json>")[0]!));
       const next = replies.shift();
       if (next === undefined) throw new Error("Unexpected browser submission");
@@ -103,7 +104,7 @@ async function fixture(replies: Reply[], language: "en" | "zh-CN" = "en", { repo
     },
   });
   const adapter = createChatGptWebAdapter(provider);
-  return { provider, turns, envelopes, prompts, released, retain: (key: string) => { retained.add(key); },
+  return { provider, turns, envelopes, prompts, stageCounts, released, retain: (key: string) => { retained.add(key); },
     run: async (parsed: ReturnType<typeof request>, abortSignal?: AbortSignal) => {
       const events: AdapterEvent[] = [];
       await adapter.runTurn!(parsed, { headers: new Headers(), abortSignal }, event => events.push(event));
@@ -229,6 +230,25 @@ test("a resync whose complete resend is beyond one message and still unreadable 
     expect(f.turns).toHaveLength(2);
   } finally { await f.close(); }
 }, 30_000);
+
+test("a staged complete resend that stays unreadable asks Codex to compact", async () => {
+  // Ten records of ~12k tokens exceed one 103,000-token Pro message but stage into a few parts.
+  const records = Array.from({ length: 10 }, (_, i) => ({ role: "user", content: `record ${i} ${"word ".repeat(12_000)}` }));
+  const f = await fixture([requestResync, requestResync], "en", { reportReuse: true });
+  try {
+    const thread = randomUUID();
+    const previous = request(thread, records);
+    const ns = chatGptWebExecutionNamespace(f.provider);
+    const key = chatGptConversationKey(previous, ns)!;
+    rememberRetainedConversationSource(previous, ns, key);
+    f.retain(key);
+    const events = await f.run(request(thread, [...records, { role: "assistant", content: "Earlier reply" }, { role: "user", content: "Continue" }]));
+    expect(f.envelopes.map(e => e.transport_context.mode)).toEqual(["append", "complete"]);
+    expect(f.stageCounts[0]).toBe(0);
+    expect(f.stageCounts[1]).toBeGreaterThan(0);
+    expect(events.find(e => e.type === "error")).toMatchObject({ retryable: false, code: "context_length_exceeded" });
+  } finally { await f.close(); }
+}, 60_000);
 
 test("a resync request from a continued conversation still recovers once in a new conversation", async () => {
   const thread = randomUUID();
