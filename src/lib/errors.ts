@@ -30,6 +30,8 @@ export interface CodexErrorPayload {
   message: string;
   type: string;
   code: string | null;
+  /** The bridge's own code when `code` carries the Codex retry semantics instead. */
+  param?: string | null;
 }
 
 function isOverloadMessage(text: string): boolean {

@@ -82,3 +82,31 @@ test("the first terminal event is authoritative for both encoders", async () => 
   expect(json.incomplete_details).toEqual(sse.response.incomplete_details);
   expect(json.output).toEqual([]);
 });
+
+test("a non-retryable bridge failure reaches Codex as invalid_prompt with its message and own code", async () => {
+  const events: AdapterEvent[] = [{ type: "error", message: "Fixture resync failed", status: 502,
+    errorType: "server_error", code: "context_resync_failed", retryable: false, usage }];
+  const json = buildResponseJSON(events, "fixture");
+  const sse = await encodeStream(events, false);
+  for (const response of [json, sse.response]) {
+    expect(response.status).toBe("failed");
+    expect(response.error).toEqual({ message: "Fixture resync failed", type: "server_error",
+      code: "invalid_prompt", param: "context_resync_failed" });
+    expect(response.last_error).toEqual(response.error);
+  }
+});
+
+test("Codex-handled codes and retryable failures keep their code", async () => {
+  for (const [code, retryable] of [["context_length_exceeded", false], ["rate_limit_exceeded", false],
+    ["previous_response_not_found", false], ["client_cancelled", false], ["upstream_server_error", true],
+    ["chatgpt_public_answer_missing", undefined]] as const) {
+    const events: AdapterEvent[] = [{ type: "error", message: "Fixture failure", status: 502, errorType: "server_error",
+      code, ...(retryable === undefined ? {} : { retryable }), usage }];
+    const json = buildResponseJSON(events, "fixture");
+    const sse = await encodeStream(events, false);
+    for (const response of [json, sse.response]) {
+      expect((response.error as Record<string, unknown>).code).toBe(code);
+      expect(response.error).not.toHaveProperty("param");
+    }
+  }
+});

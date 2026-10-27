@@ -37,7 +37,23 @@ export function responseError(status: number, type: string, message: string): Co
   return classifyError(status, type, message);
 }
 
+// Codex reads only error.code from response.failed and retries every code it does not know, so a
+// failure the bridge ruled out for resubmission would run again. These codes keep their own Codex
+// handling (compaction, quota, rate-limit back-off, policy, WebSocket recovery) or are cancellations.
+const CODEX_HANDLED_ERROR_CODES = new Set([
+  "context_length_exceeded", "insufficient_quota", "usage_not_included", "rate_limit_exceeded", "slow_down",
+  "server_is_overloaded", "invalid_prompt", "cyber_policy", "bio_policy", "misalignment_policy_violation",
+  "previous_response_not_found", "websocket_connection_limit_reached", "client_cancelled", "client_closed_request",
+]);
+
 export function adapterFailureFromEvent(event: Extract<AdapterEvent, { type: "error" }>): { httpStatus: number; error: CodexErrorPayload } {
+  const failure = classifiedAdapterFailure(event);
+  if (event.retryable !== false || (failure.error.code && CODEX_HANDLED_ERROR_CODES.has(failure.error.code))) return failure;
+  // invalid_prompt is the Codex code that is never retried and shows the message unchanged.
+  return { ...failure, error: { ...failure.error, code: "invalid_prompt", param: failure.error.code } };
+}
+
+function classifiedAdapterFailure(event: Extract<AdapterEvent, { type: "error" }>): { httpStatus: number; error: CodexErrorPayload } {
   if (event.status === undefined && event.errorType === undefined && event.code === undefined) {
     return adapterFailureFromMessage(event.message);
   }
