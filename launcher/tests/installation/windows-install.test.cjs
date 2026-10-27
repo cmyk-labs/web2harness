@@ -143,11 +143,21 @@ test("failed runtime preparation restores old program, runtime, receipt and regi
   assert.equal(checkPackagedRuntimeReady(f.runtimeOptions), installed);
 });
 
-test("rerunning the same installer fully checks dependencies even with a valid startup receipt", async t => {
+test("rerunning the same installer repairs file-set or size damage; content-only damage needs diagnostics first", async t => {
   const f = fixture(t); const installed = await previousInstall(f);
   const dependency = path.join(installed, "app/node_modules/fixture/index.js");
-  fs.writeFileSync(dependency, "BAD");
+  fs.writeFileSync(dependency, "BROKEN");
   assert.equal(checkPackagedRuntimeReady(f.runtimeOptions), installed);
+  await beginInstall(f.options, f.services);
+  await commitInstall(f.options, f.services);
+  assert.equal(fs.readFileSync(dependency, "utf8"), "old");
+  // Same-size content damage passes setup's size check while the receipt is valid.
+  fs.writeFileSync(dependency, "BAD");
+  await beginInstall(f.options, f.services);
+  await commitInstall(f.options, f.services);
+  assert.equal(fs.readFileSync(dependency, "utf8"), "BAD");
+  // Full diagnostics remove the receipt after finding it; the next setup rebuilds the runtime.
+  fs.rmSync(`${installed}.verified.json`);
   await beginInstall(f.options, f.services);
   await commitInstall(f.options, f.services);
   assert.equal(fs.readFileSync(dependency, "utf8"), "old");

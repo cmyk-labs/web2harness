@@ -126,7 +126,7 @@ function runtimeFilePaths(runtimeRoot) {
   return paths.sort(comparePaths);
 }
 
-function validateRuntimeFile(runtimeRoot, canonicalRoot, file) {
+function validateRuntimeFile(runtimeRoot, canonicalRoot, file, hashContent = true) {
   const absolutePath = path.join(runtimeRoot, ...file.path.split("/"));
   let metadata;
   try {
@@ -145,17 +145,25 @@ function validateRuntimeFile(runtimeRoot, canonicalRoot, file) {
   if (metadata.size !== file.size) {
     throw new RuntimeIntegrityError("damaged-runtime", `Runtime bundle file size mismatch: ${absolutePath}`);
   }
+  if (!hashContent) return;
   const sha256 = createHash("sha256").update(fs.readFileSync(absolutePath)).digest("hex");
   if (sha256 !== file.sha256) {
     throw new RuntimeIntegrityError("damaged-runtime", `Runtime bundle file checksum mismatch: ${absolutePath}`);
   }
 }
 
-function inspectRuntimeBundle(runtimeRoot, identity, progress) {
+// Installation, upgrade and first-launch preparation trust the checksummed package payload, as an
+// installer trusts its verified archive: they check the identity, the exact file set, each file's
+// type and size, and the content of the entry files. Hashing every dependency file twice made
+// about half of each Windows setup (2026-10 timings: 37-54 s of 85-105 s). Full content hashes
+// run in explicit diagnostics (`fullContent`); a failure there invalidates the receipt, and the
+// next setup rebuilds the runtime from its payload.
+function inspectRuntimeBundle(runtimeRoot, identity, progress, { fullContent = false } = {}) {
   const manifest = readRuntimeManifest(runtimeRoot, identity);
   const expectedPaths = manifest.files.map(file => file.path);
   const expectedSet = new Set(expectedPaths);
   const paths = runtimeBundlePaths(runtimeRoot, identity.platform);
+  const entryPaths = new Set();
   for (const required of [
     paths.executable,
     paths.entrypoint,
@@ -166,6 +174,7 @@ function inspectRuntimeBundle(runtimeRoot, identity, progress) {
     if (!expectedSet.has(relativePath)) {
       throw new RuntimeIntegrityError("invalid-manifest", `Runtime manifest does not declare required file: ${required}`);
     }
+    entryPaths.add(relativePath);
   }
 
   const actualPaths = runtimeFilePaths(runtimeRoot);
@@ -183,7 +192,7 @@ function inspectRuntimeBundle(runtimeRoot, identity, progress) {
   const canonicalRoot = fs.realpathSync(runtimeRoot);
   let completed = 0;
   for (const file of manifest.files) {
-    validateRuntimeFile(runtimeRoot, canonicalRoot, file);
+    validateRuntimeFile(runtimeRoot, canonicalRoot, file, fullContent || entryPaths.has(file.path));
     progress?.advance(++completed, manifest.files.length);
   }
   if (identity.platform !== "win32" && (fs.statSync(paths.executable).mode & 0o111) === 0) {
@@ -192,8 +201,9 @@ function inspectRuntimeBundle(runtimeRoot, identity, progress) {
   return { manifest, runtimeRoot: paths.runtimeRoot };
 }
 
+/** Explicit diagnostics: every file's content is compared with its manifest hash. */
 function validateRuntimeBundle(runtimeRoot, identity) {
-  return inspectRuntimeBundle(runtimeRoot, identity).runtimeRoot;
+  return inspectRuntimeBundle(runtimeRoot, identity, undefined, { fullContent: true }).runtimeRoot;
 }
 
 async function waitForPackagedRuntimeBundle({
@@ -264,18 +274,23 @@ function recordVerifiedInstall(runtimeRoot, manifest) {
   return runtimeRoot;
 }
 
-function inspectInstalledRuntimeStartup(runtimeRoot, identity) {
-  const manifest = readRuntimeManifest(runtimeRoot, identity);
+/** A completed installation's receipt. Diagnostics remove it after finding damage. */
+function assertRuntimeReceipt(runtimeRoot, identity, bundleId) {
   let receipt;
   try { receipt = JSON.parse(fs.readFileSync(runtimeRoot + ".verified.json", "utf8")); }
   catch (error) {
     if (!missing(error) && !(error instanceof SyntaxError)) throw error;
     throw new RuntimeIntegrityError("missing-receipt", "Runtime installation needs a complete integrity check");
   }
-  if (!receipt || receipt.schemaVersion !== 1 || receipt.bundleId !== manifest.bundleId
+  if (!receipt || receipt.schemaVersion !== 1 || receipt.bundleId !== bundleId
     || receipt.appVersion !== identity.version || receipt.platform !== identity.platform || receipt.arch !== identity.arch) {
     throw new RuntimeIntegrityError("invalid-receipt", "Runtime installation needs a complete integrity check");
   }
+}
+
+function inspectInstalledRuntimeStartup(runtimeRoot, identity) {
+  const manifest = readRuntimeManifest(runtimeRoot, identity);
+  assertRuntimeReceipt(runtimeRoot, identity, manifest.bundleId);
   const paths = runtimeBundlePaths(runtimeRoot, identity.platform);
   const entries = [paths.executable, paths.entrypoint,
     path.join(runtimeRoot, "app", "browser-helper.cjs"), path.join(runtimeRoot, ...manifest.launcher.split("/"))];
@@ -371,6 +386,9 @@ function installVerifiedRuntime({ source, sourceBundle, coreHome, identity, prog
   if (fs.existsSync(destination)) {
     try {
       progress.start("verifying-installed", { totalFiles: sourceBundle.manifest.files.length });
+      // Diagnostics invalidate the receipt after finding damage, and an interrupted setup never
+      // wrote one. Then rebuild from the package payload instead of auditing every file.
+      assertRuntimeReceipt(destination, identity, sourceBundle.manifest.bundleId);
       inspectRuntimeBundle(destination, expectedIdentity, progress);
       progress.complete();
       return recordVerifiedInstall(destination, sourceBundle.manifest);

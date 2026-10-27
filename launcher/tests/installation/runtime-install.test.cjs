@@ -13,7 +13,7 @@ const {
   waitForPackagedRuntimeSource,
 } = require("../../electron/installation/runtime-install.cjs");
 
-test("fresh installation hashes the source and candidate once, then commits without re-reading files", async () => {
+test("fresh installation hashes only entry files of the source and candidate, then commits without re-reading", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "web2harness-runtime-passes-"));
   const resourcesPath = runtimeFixture(root), coreHome = path.join(root, "home");
   const original = fs.readFileSync, reads = [], progress = [];
@@ -22,10 +22,13 @@ test("fresh installation hashes the source and candidate once, then commits with
     const installed = await preparePackagedRuntime({ app: { isPackaged: true, getVersion: () => "0.2.0" },
       coreHome, resourcesPath, onProgress: event => progress.push(event) });
     fs.readFileSync = original;
+    // Dependency contents are trusted from the checksummed payload; sizes and the file set are still checked.
     const dependency = path.join("app", "node_modules", "zod", "v4", "index.js");
-    assert.equal(reads.filter(file => file === path.join(resourcesPath, "runtime", dependency)).length, 1);
-    assert.equal(reads.filter(file => file.includes(".tmp-") && file.endsWith(dependency)).length, 1);
-    assert.equal(reads.filter(file => file === path.join(installed, dependency)).length, 0);
+    assert.equal(reads.filter(file => file.endsWith(dependency)).length, 0);
+    const entry = path.join("app", "cli.js");
+    assert.equal(reads.filter(file => file === path.join(resourcesPath, "runtime", entry)).length, 1);
+    assert.equal(reads.filter(file => file.includes(".tmp-") && file.endsWith(entry)).length, 1);
+    assert.equal(reads.filter(file => file === path.join(installed, entry)).length, 0);
     assert.ok(progress.some(event => event.reason === "first-install"));
     for (const stage of ["waiting-source", "verifying-source", "copying-runtime", "verifying-copy", "committing-runtime"]) {
       assert.ok(progress.some(event => event.stage === stage && event.status === "completed" && event.elapsedMs >= 0));
@@ -328,23 +331,55 @@ for (const relativePath of [
   });
 }
 
-test("packaged runtime rejects same-count content corruption", () => {
+test("installation rejects size and entry corruption; full diagnostics alone audit dependency content", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "web2harness-runtime-corrupt-"));
   const resourcesPath = runtimeFixture(root);
   const coreHome = path.join(root, "core-home");
-  const dependency = path.join(resourcesPath, "runtime", "app", "node_modules", "zod", "v4", "index.js");
-  fs.writeFileSync(dependency, "bad-v4");
+  const app = { isPackaged: true, getVersion: () => "0.2.0" };
+  const identity = { version: "0.2.0", platform: process.platform, arch: process.arch };
+  const source = path.join(resourcesPath, "runtime");
+  const dependency = path.join(source, "app", "node_modules", "zod", "v4", "index.js");
+  const entry = path.join(source, "app", "cli.js");
   try {
-    assert.throws(
-      () => ensurePackagedRuntime({
-        app: { isPackaged: true, getVersion: () => "0.2.0" },
-        coreHome,
-        resourcesPath,
-      }),
-      /checksum mismatch/,
-    );
-    assert.equal(fs.existsSync(coreHome), false);
+    fs.writeFileSync(dependency, "damaged");
+    assert.throws(() => ensurePackagedRuntime({ app, coreHome, resourcesPath }), /size mismatch/);
+    fs.writeFileSync(dependency, "zod-v4");
+    fs.writeFileSync(entry, "bad");
+    assert.throws(() => ensurePackagedRuntime({ app, coreHome, resourcesPath }), /checksum mismatch/);
+    assert.equal(fs.existsSync(path.join(coreHome, "versions", `0.2.0-${process.platform}-${process.arch}`)), false);
+    fs.writeFileSync(entry, "cli");
+    // Same-size dependency damage is beyond the installation check and is found by diagnostics.
+    fs.writeFileSync(dependency, "bad-v4");
+    assert.throws(() => validateRuntimeBundle(source, identity), /checksum mismatch/);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("setup rebuilds an installed runtime whose receipt diagnostics invalidated", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "web2harness-runtime-receipt-repair-"));
+  const resourcesPath = runtimeFixture(root);
+  const coreHome = path.join(root, "core-home");
+  const app = { isPackaged: true, getVersion: () => "0.2.0" };
+  const original = fs.readFileSync;
+  try {
+    const installed = ensurePackagedRuntime({ app, coreHome, resourcesPath });
+    const dependency = path.join(installed, "app", "node_modules", "zod", "v4", "index.js");
+    fs.writeFileSync(dependency, "bad-v4");
+    // A valid receipt keeps the fast path: same-size dependency damage is not audited by setup.
+    assert.equal(ensurePackagedRuntime({ app, coreHome, resourcesPath }), installed);
+    assert.equal(original(dependency, "utf8"), "bad-v4");
+    // Diagnostics found the damage and removed the receipt; setup then rebuilds without hashing it.
+    fs.rmSync(`${installed}.verified.json`);
+    const reads = [];
+    fs.readFileSync = (file, ...args) => { reads.push(String(file)); return original(file, ...args); };
+    assert.equal(ensurePackagedRuntime({ app, coreHome, resourcesPath }), installed);
+    fs.readFileSync = original;
+    assert.equal(original(dependency, "utf8"), "zod-v4");
+    assert.equal(reads.filter(file => file === dependency).length, 0);
+    assert.ok(fs.existsSync(`${installed}.verified.json`));
+  } finally {
+    fs.readFileSync = original;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
