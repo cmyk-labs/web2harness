@@ -27,7 +27,7 @@ This document maintains reusable capability cases: prompts, pass criteria and re
 
 ## Release requirements and case index
 
-The maintainer reviews the applicable CAP-001–006, CAP-008–011 and Q01–Q17 cases before publication. Exercise new or affected behavior, retain reviewed valid evidence and combine compatible checks in shared flows. Record the agreed scope and keep passed, failed, unexecuted and explicitly deferred items distinct. Do not reopen completed or excluded work merely because a checklist row combines several observations. This is manual capability acceptance: neither `bun run verify` nor GitHub Actions runs or enforces these cases automatically, and no fixed JSON manifest is required.
+The maintainer reviews the applicable CAP-001–006, CAP-008–011 and Q01–Q17 cases before publication. Exercise new or affected behavior, retain reviewed valid evidence and combine compatible checks in shared flows. The [release level](release.md#release-levels) sets which cases run by default. Record the agreed scope and keep passed, failed, unexecuted and explicitly deferred items distinct. Do not reopen completed or excluded work merely because a checklist row combines several observations. This is manual capability acceptance: neither `bun run verify` nor GitHub Actions runs or enforces these cases automatically, and no fixed JSON manifest is required.
 
 | ID | Capability | Coverage applicability | Key pass evidence |
 | --- | --- | --- | --- |

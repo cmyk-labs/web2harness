@@ -37,6 +37,20 @@ Use the [standard isolated test procedure](development.md#standard-isolated-test
 
 For each candidate, record version, source commit/tag, artifact SHA-256, OS version/architecture, clean/upgrade path, previous installed version, Codex version, ChatGPT plan, enabled mode, and each result. Keep passed, failed, and not-executed checks separate. Include redacted failure logs and reproduction steps; never publish cookies, tunnel IDs, API keys, bearer tokens, credentials, or prompt contents. Keep raw evidence and production baselines in ignored local storage.
 
+<a id="release-levels"></a>
+
+### Acceptance scope by release level
+
+The version change sets the default scope. Each level includes the one before it, and every changed area still runs its affected checks and capability cases. The maintainer can widen the scope for a release; record any deferral.
+
+| Release | Default acceptance |
+| --- | --- |
+| Patch (`x.y.Z`) | Fixture checks and capability cases for the changed behavior, the relocated runtime and native package smokes, and on each changed platform's clean disposable OS image a fresh install, an upgrade from the previous public release, and an ordinary uninstall. Every-release cases that the patch does not affect reuse the previous release's reviewed evidence. |
+| Minor (`x.Y.0`) | Authenticated runs of the core tasks (CAP-001–CAP-006) and the complete [Windows installation, recovery, and uninstall](#windows-installation) table. |
+| Major (`X.0.0`) | The full native target matrix, [platform account acceptance](#platform-acceptance), every applicable release capability case, and the independent-session review regression when the maintainer approves it. |
+
+Ask the maintainer about the independent-session review for every release, as described above; the level only sets the default expectation. Run installation smokes from a clean VM snapshot restored before each run, automated through silent setup (`/S /currentuser`) where the scenario allows, and keep `setup-timings.jsonl` with the result. Automated runs remain disposable-OS acceptance for the tested scenario only.
+
 Source identity normalizes CRLF in supported text files, including NSIS includes and packaging patches, so checkout line endings do not change the candidate identity. Artifact SHA-256 checks still cover the exact distributed bytes.
 
 The maintainer reviews completed checks, unresolved failures and unexecuted items before authorizing publication. Record any explicit decision to defer a manual check or accept a known limitation, including responsibility and follow-up; describe it accurately in the release notes instead of marking it passed. Dependency audit results remain separate from functional results. CI continues to enforce automated verification, native package smoke, signatures where applicable and asset integrity; it does not require a JSON capability manifest. A prior artifact does not establish the integrity of newly built bytes.
