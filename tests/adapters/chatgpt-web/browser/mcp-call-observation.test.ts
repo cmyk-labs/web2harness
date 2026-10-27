@@ -82,7 +82,7 @@ test("an issued but unreceived call cannot become a successful ordinary reply; R
   expect(failure).toMatchObject({code:"mcp_handoff_not_received",status:502,retryable:false});
   expect(()=>broker.confirmHandoffPhysicalSettlement(token)).toThrow("fence");
   const body=await new Response(bridgeToResponsesSSE((async function*(){yield {type:"error" as const,message:failure.message,status:failure.status,code:failure.code,errorType:failure.errorType,retryable:failure.retryable}})(),"gpt-6-sol")).text();
-  expect(body).toContain('"code":"mcp_handoff_not_received"'); expect(body).not.toContain('"type":"response.completed"');
+  expect(body).toContain('"code":"invalid_prompt"'); expect(body).toContain('"param":"mcp_handoff_not_received"'); expect(body).not.toContain('"type":"response.completed"');
 }));
 
 test("a real late receipt settles inside the same fence budget; ordinary answers need no MCP call", () => brokerFixture(async(broker,token)=>{

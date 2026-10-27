@@ -1321,7 +1321,7 @@ describe("ChatGPT outer-native harness v4", () => {
       expect(events.at(-1)).toMatchObject({ type: "error", code: "chatgpt_stopped_thinking", status: 502, retryable: false });
       const response = buildResponseJSON(events, CHATGPT_WEB_MODEL_ID);
       expect(response).toMatchObject({ status: "failed", retryable: false,
-        error: { type: "server_error", code: "chatgpt_stopped_thinking" } });
+        error: { type: "server_error", code: "invalid_prompt", param: "chatgpt_stopped_thinking" } });
       expect(JSON.stringify(response)).toContain("usage limit may have been reached");
       expect(browserStarts).toBe(1);
       expect(events.some(event => event.type === "done")).toBeFalse();
@@ -1768,7 +1768,7 @@ describe("ChatGPT outer-native harness v4", () => {
     expect(missingEffort).toMatchObject({
       status: "failed",
       retryable: false,
-      error: { type: "server_error", code: "upstream_server_error" },
+      error: { type: "server_error", code: "invalid_prompt", param: "upstream_server_error" },
     });
     expect(missingEffort.error.code).not.toBe("server_is_overloaded");
 

@@ -195,7 +195,8 @@ test("actual Responses failure frames keep page errors, generic 503, overload, a
     const body = await new Response(bridgeToResponsesSSE((async function* () { yield event; })(), "gpt-6-sol")).text();
     const failed = body.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)))
       .find(item => item.type === "response.failed");
-    expect(failed.response.error.code).toBe(code);
+    // Non-retryable bridge codes reach Codex as invalid_prompt and stay distinct in param.
+    expect(failed.response.error).toMatchObject(event.retryable === false ? { code: "invalid_prompt", param: code } : { code });
     expect(failed.response.error.message).toBe(event.message);
   }
 });
