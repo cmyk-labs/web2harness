@@ -57,7 +57,8 @@ function request(thread = randomUUID(), input: unknown[] = [{ role: "user", cont
 }
 
 type Reply = string | ((turn: BrowserTurn, prompt: string) => string | Promise<string>);
-async function fixture(replies: Reply[], language: "en" | "zh-CN" = "en") {
+async function fixture(replies: Reply[], language: "en" | "zh-CN" = "en", { reportReuse = false } = {}) {
+  const retained = new Set<string>();
   const released: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const body = await req.json() as { conversationKey: string };
@@ -83,7 +84,14 @@ async function fixture(replies: Reply[], language: "en" | "zh-CN" = "en") {
   worker.run = turn => withQueuedRequest({ descriptorPath: queue, job: turn.scheduling!, traceId: turn.traceId, signal: turn.abortSignal,
     execute: async () => {
       turns.push(turn);
-      const prepared = await (turn.prepareResume ?? turn.prepare)();
+      // Like the launcher host: an existing retained conversation is continued with the
+      // resume prompt, otherwise a new conversation receives the complete prompt.
+      const reused = turn.conversationKey !== undefined && retained.has(turn.conversationKey);
+      if (reportReuse) {
+        await turn.onPreparedSelected?.(reused);
+        if (turn.conversationKey) retained.add(turn.conversationKey);
+      }
+      const prepared = await (reportReuse ? reused ? turn.prepareResume! : turn.prepare : turn.prepareResume ?? turn.prepare)();
       prompts.push(prepared.text);
       envelopes.push(JSON.parse(prepared.contextFile?.text ?? prepared.text.split("<codex_context_json>\n")[1]!.split("\n</codex_context_json>")[0]!));
       const next = replies.shift();
@@ -95,7 +103,7 @@ async function fixture(replies: Reply[], language: "en" | "zh-CN" = "en") {
     },
   });
   const adapter = createChatGptWebAdapter(provider);
-  return { provider, turns, envelopes, prompts, released,
+  return { provider, turns, envelopes, prompts, released, retain: (key: string) => { retained.add(key); },
     run: async (parsed: ReturnType<typeof request>, abortSignal?: AbortSignal) => {
       const events: AdapterEvent[] = [];
       await adapter.runTurn!(parsed, { headers: new Headers(), abortSignal }, event => events.push(event));
@@ -172,6 +180,36 @@ test.each(["repeat", "mixed", "invalid-tool", "worker-failure"])("recovery %s is
     expect(await f.run(parsed)).toEqual(events);
     expect(await f.run(withProgress(parsed))).toEqual(events);
     expect(f.turns).toHaveLength(2);
+  } finally { await f.close(); }
+});
+
+test("a resync request from a new conversation with the complete context is terminal without resending it", async () => {
+  const f = await fixture([requestResync], "zh-CN", { reportReuse: true });
+  try {
+    const parsed = request();
+    const events = await f.run(parsed);
+    expect(events.find(e => e.type === "error")).toMatchObject({ retryable: false, code: "context_resync_failed" });
+    expect(JSON.stringify(events)).not.toContain("正在重新同步");
+    expect(f.envelopes.map(e => e.transport_context.mode)).toEqual(["complete"]);
+    expect(await f.run(parsed)).toEqual(events);
+    expect(f.turns).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+test("a resync request from a continued conversation still recovers once in a new conversation", async () => {
+  const thread = randomUUID();
+  const input = [{ role: "user", content: "Start" }];
+  const previous = request(thread, input);
+  const f = await fixture([requestResync, "Recovered."], "en", { reportReuse: true });
+  try {
+    const ns = chatGptWebExecutionNamespace(f.provider);
+    const key = chatGptConversationKey(previous, ns)!;
+    rememberRetainedConversationSource(previous, ns, key);
+    f.retain(key);
+    const events = await f.run(request(thread, [...input, { role: "assistant", content: "Earlier reply" }, { role: "user", content: "Continue" }]));
+    expect(f.envelopes.map(e => e.transport_context.mode)).toEqual(["append", "complete"]);
+    expect(events.filter(e => e.type === "done")).toHaveLength(1);
+    expect(JSON.stringify(events)).toContain("Resynchronizing task context");
   } finally { await f.close(); }
 });
 

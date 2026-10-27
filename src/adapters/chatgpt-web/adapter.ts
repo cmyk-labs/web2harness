@@ -810,6 +810,7 @@ export function createChatGptWebAdapter(
           // Native replies stay private until classification. A rejected control response must
           // neither enter the final text feed nor become a retained canonical baseline.
           let attemptText = "";
+          let attemptReused: boolean | undefined;
           const answer = await worker.run({
             ...(mode.nativeTools ? { nativeToolDefinitions: parsed.context.tools ?? [] } : {}),
             ...(resyncEnabled ? { textDelivery: "buffered" } : {}),
@@ -834,6 +835,7 @@ export function createChatGptWebAdapter(
             abortSignal: browserAbort.signal,
             ...(parsed._compactionRequest ? { compaction: true } : {}),
             ...submissionLifecycle,
+            onPreparedSelected: reused => { attemptReused = reused; },
             onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
             onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
             onTextDelta: delta => { if (resyncEnabled) attemptText += delta; else text.push(delta); },
@@ -849,6 +851,12 @@ export function createChatGptWebAdapter(
               await releaseRetainedConversation?.();
               browserAbort.signal.throwIfAborted();
               if (resyncAttempted) throw contextResyncError("context_resync_failed", language);
+              if (attemptReused === false) {
+                // A new conversation already received the complete current context. Sending the
+                // same context to another new conversation cannot supply what the model lacked.
+                diagnosticEvent("info", "browser.context_resync", { traceId, reason, attempt: 0, outcome: "not_repeated" });
+                throw contextResyncError("context_resync_failed", language);
+              }
               resyncAttempted = true;
               diagnosticEvent("info", "browser.context_resync", { traceId, reason, attempt: 1 });
               trace.push({ kind: "commentary", text: contextResyncProgress(language) });
