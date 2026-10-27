@@ -28,7 +28,7 @@ test("DEV accepts v4 preferences without changing the config", () => {
     mkdirSync(paths.home);
     const content = JSON.stringify({ version: 4, experimentalBiggerContext: true });
     writeFileSync(paths.configPath, content);
-    expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: false });
+    expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: false, contextBudget: "web" });
     expect(readFileSync(paths.configPath, "utf8")).toBe(content);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

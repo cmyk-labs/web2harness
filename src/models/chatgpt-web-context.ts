@@ -6,7 +6,7 @@ import {
 } from "./chatgpt-web-model-types";
 
 import budgetOptions from "../../launcher/shared/context-budget-options.json";
-import { contextBudgetValues } from "../../launcher/shared/context-budget-values";
+import { contextBudgetValues, webContextBudgetValues } from "../../launcher/shared/context-budget-values";
 /** Shared Codex-facing policy; not a measurement of ChatGPT's physical model capacity. */
 export const CHATGPT_WEB_CONTEXT_WINDOW = budgetOptions.defaults.standard;
 export const CHATGPT_WEB_EFFECTIVE_CONTEXT_WINDOW_PERCENT = budgetOptions.effectivePercent;
@@ -71,10 +71,17 @@ export function resolveChatGptWebContextLimits(
     && !(effort === "xhigh" && capabilities.extraHighAvailable)) {
     throw new Error(`ChatGPT Plus context limit is not defined for unavailable effort: ${effort}`);
   }
-  const group = backendModel === CHATGPT_WEB_BACKEND_MODEL && effort === "low" ? "fast" : "standard";
-  const window = budgetOptions.defaults[group];
-  const { contextWindow, effectiveContextWindowPercent, autoCompactTokenLimit } = contextBudgetValues(window, backendModel === CHATGPT_WEB_BACKEND_MODEL
-    && capabilities.experimentalContextFiles === true && capabilities.experimentalContextTripleBudget === true);
+  // Budgets apply to automatic Sol/Pro routes; Luna and Zero Risk keep the standard window. The
+  // triple flag wins over a disagreeing contextBudget, as in normalizeContextPreferences.
+  const automatic = backendModel === CHATGPT_WEB_BACKEND_MODEL;
+  const triple = automatic && capabilities.experimentalContextFiles === true && capabilities.experimentalContextTripleBudget === true;
+  if (automatic && !triple && capabilities.contextBudget === "web") {
+    const { contextWindow, effectiveContextWindowPercent, autoCompactTokenLimit } = webContextBudgetValues(
+      effort === "low" ? "fast" : effort === "max" ? "pro" : "standard", capabilities.proAvailable);
+    return { contextWindow, effectiveContextWindowPercent, autoCompactTokenLimit };
+  }
+  const window = budgetOptions.defaults[automatic && effort === "low" ? "fast" : "standard"];
+  const { contextWindow, effectiveContextWindowPercent, autoCompactTokenLimit } = contextBudgetValues(window, triple);
   return { contextWindow, effectiveContextWindowPercent, autoCompactTokenLimit };
 }
 

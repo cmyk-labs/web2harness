@@ -228,6 +228,7 @@ test("Triple budget expands the unified standard DEV compaction window and fails
   const config = {
     ...defaultConfig("browser-only"),
     purpose: "dev-harness" as const,
+    contextBudget: "standard" as const,
     solAvailable: true,
     extraHighAvailable: true, proAvailable: true,
   };
@@ -245,6 +246,8 @@ test("Triple budget expands the unified standard DEV compaction window and fails
   const normal = new DevChatDriver(config, store, factory, root);
   const normalState = normal.open("normal-window", "chatgpt-web/high").state;
   expect(normal.status(normalState).autoCompactTokenLimit).toBe(244_800);
+  const web = new DevChatDriver({ ...config, contextBudget: "web" }, store, factory, root);
+  expect(web.status(web.open("web-window", "chatgpt-web/high").state).autoCompactTokenLimit).toBe(95_000);
 
   const biggerConfig = { ...config, experimentalContextFiles: true, experimentalContextTripleBudget: true };
   const bigger = new DevChatDriver(biggerConfig, store, factory, root, { contextFiles: true, contextTripleBudget: true });

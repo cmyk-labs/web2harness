@@ -35,3 +35,35 @@ test("defaults obey mode support and do not silently accept invalid explicit cho
   assert.equal(cleared.experimentalContextTripleBudget, false);
   assert.equal(cleared.contextPreferenceSources.budget, "default");
 });
+
+test("the web-safe budget is the default; explicit standard and triple choices survive the upgrade", () => {
+  for (const source of [undefined, "default", "legacy"]) {
+    const value = normalize({ experimentalContextTripleBudget: false, contextPreferenceSources: source ? { budget: source } : undefined });
+    assert.equal(value.contextBudget, "web");
+    assert.equal(value.experimentalContextTripleBudget, false);
+    assert.equal(value.contextPreferenceSources.budget, "default");
+  }
+  // Before contextBudget existed, a sourced choice was stored only as the triple flag.
+  assert.equal(normalize({ experimentalContextTripleBudget: false, contextPreferenceSources: { budget: "user" } }).contextBudget, "standard");
+  assert.equal(normalize({ experimentalContextTripleBudget: true, contextPreferenceSources: { budget: "user" } }).contextBudget, "triple");
+  for (const budget of ["web", "standard", "triple"]) {
+    const value = normalize({ contextBudget: budget, experimentalContextTripleBudget: budget === "triple", contextPreferenceSources: { budget: "user" } });
+    assert.equal(value.contextBudget, budget);
+    assert.equal(value.experimentalContextTripleBudget, budget === "triple");
+    assert.deepEqual(normalize(value), value, "repeated reads are stable");
+  }
+  assert.throws(() => normalize({ contextBudget: "double" }), /Invalid contextBudget/);
+  assert.throws(() => normalize({ contextPreferenceSources: { budget: "user" } }), /Missing user contextBudget/);
+});
+
+test("a later triple flag from an older version wins over a disagreeing contextBudget", () => {
+  const user = { contextPreferenceSources: { budget: "user" } };
+  assert.equal(normalize({ ...user, contextBudget: "web", experimentalContextTripleBudget: true }).contextBudget, "triple");
+  assert.equal(normalize({ ...user, contextBudget: "triple", experimentalContextTripleBudget: false }).contextBudget, "standard");
+  assert.equal(normalize({ ...user, contextBudget: "web", experimentalContextTripleBudget: false }).contextBudget, "web");
+  // Without file transport a triple choice returns to the default web-safe budget.
+  const cleared = normalize({ experimentalContextFiles: false, contextBudget: "triple", experimentalContextTripleBudget: true,
+    contextPreferenceSources: { files: "user", budget: "user" } });
+  assert.equal(cleared.contextBudget, "web");
+  assert.equal(cleared.contextPreferenceSources.budget, "default");
+});

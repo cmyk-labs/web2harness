@@ -155,6 +155,7 @@ for (const files of [false, true]) {
       ...fixtureConfig(),
       experimentalContextFiles: files,
       experimentalContextTripleBudget: files,
+      contextBudget: files ? "triple" as const : "standard" as const,
       contextPreferenceSources: { files: "user", budget: "user" } as const,
     };
     const original = structuredClone(config);
@@ -183,8 +184,9 @@ for (const version of [3, 4, 5]) for (const bom of ["", "\uFEFF"]) {
     expect(readDevChatExperimentalFeatures(paths)).toEqual({
       contextFiles: loaded.experimentalContextFiles,
       contextTripleBudget: loaded.experimentalContextTripleBudget,
+      contextBudget: loaded.contextBudget,
     });
-    expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: true });
+    expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: true, contextBudget: "triple" });
     configModule.saveConfig(loaded);
     expect(readFileSync(paths.configPath, "utf8").startsWith("\uFEFF")).toBe(Boolean(bom));
     expect(configModule.loadConfig()).toEqual(loaded);
@@ -193,7 +195,7 @@ for (const version of [3, 4, 5]) for (const bom of ["", "\uFEFF"]) {
 
 test("DEV preference reads retain missing-file defaults and reject invalid BOM content", () => {
   const paths = resolveDevProfilePaths({ homeDirectory: root, environment: { WEB2HARNESS_DEV_HOME: join(root, "dev") } });
-  expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: false });
+  expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: false, contextBudget: "web" });
   mkdirSync(paths.home);
   for (const text of ["{", "[]", '{"version":999}']) {
     writeFileSync(paths.configPath, `\uFEFF${text}`);

@@ -73,6 +73,7 @@ export function resolveDevProfilePaths({
 export interface DevChatExperimentalFeatures {
   contextFiles: boolean;
   contextTripleBudget: boolean;
+  contextBudget: import("../../launcher/shared/context-budget-values").ContextBudget;
 }
 
 /** Read the canonical DEV runtime setting consumed by repository chat commands. */
@@ -83,7 +84,7 @@ export function readDevChatExperimentalFeatures(
   try {
     value = readConfigJson(paths.configPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { contextFiles: true, contextTripleBudget: false };
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { contextFiles: true, contextTripleBudget: false, contextBudget: "web" };
     throw new Error(
       `Could not read DEV runtime settings from ${paths.configPath}: ${error instanceof Error ? error.message : String(error)}`,
     );
@@ -92,7 +93,8 @@ export function readDevChatExperimentalFeatures(
     throw new Error(`Invalid DEV runtime settings in ${paths.configPath}`);
   }
   const config = normalizeContextPreferences(value);
-  return { contextFiles: config.experimentalContextFiles, contextTripleBudget: config.experimentalContextTripleBudget };
+  return { contextFiles: config.experimentalContextFiles, contextTripleBudget: config.experimentalContextTripleBudget,
+    contextBudget: config.contextBudget };
 }
 
 export function activateDevProfileEnvironment(paths = resolveDevProfilePaths()): DevProfilePaths {

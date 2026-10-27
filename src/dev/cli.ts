@@ -72,8 +72,9 @@ Simulator interactive commands:
   /exit                Exit
 
 Context budget setup options:
-  --context-triple-budget      Multiply windows and derived thresholds by 3
-  --standard-context-budget    Use standard windows
+  --web-context-budget         Compact before one browser message fills (default)
+  --standard-context-budget    Use the native Codex context window
+  --context-triple-budget      Multiply the standard windows and thresholds by 3
 
 Experimental settings:
   Context as File      Enable in Preferences; one attachment above the normal message threshold
@@ -377,7 +378,7 @@ export async function runDevCommand(args: string[]): Promise<void> {
       stdout.write(`launcher: ${launcher.running ? `running (pid ${launcher.pid})` : `not ready${launcher.error ? ` · ${launcher.error}` : ""}`}\n`);
       stdout.write(`config: ${config.configured ? `${config.mode} (${config.purpose})` : `not ready${config.error ? ` · ${config.error}` : ""}`}\n`);
       stdout.write(`MCP runtime: ${mcpRuntime.required ? (mcpRuntime.ready ? "ready" : `not ready${mcpRuntime.detail ? ` · ${mcpRuntime.detail}` : ""}`) : "not required"}\n`);
-      stdout.write(`Context files: ${features.contextFiles ? "enabled" : "disabled"}; budget: ${features.contextTripleBudget ? "triple (experimental)" : "standard"}\n`);
+      stdout.write(`Context files: ${features.contextFiles ? "enabled" : "disabled"}; budget: ${features.contextBudget === "triple" ? "triple (experimental)" : features.contextBudget === "web" ? "web-safe" : "standard"}\n`);
       stdout.write("Codex route: " + (route?.active ? "active in isolated DEV home" : "not installed or inactive") + "\n");
       stdout.write("Responses listener: " + (responses.ready ? responses.endpoint : "not ready") + "\n");
     }
@@ -418,10 +419,10 @@ export async function runDevCommand(args: string[]): Promise<void> {
     }
     const contextFiles = takeFlag(args, "--context-files");
     const inlineContext = takeFlag(args, "--no-context-files");
-    const tripleBudget = takeFlag(args, "--context-triple-budget");
-    const standardBudget = takeFlag(args, "--standard-context-budget");
+    const budgets = ([["--web-context-budget", "web"], ["--standard-context-budget", "standard"], ["--context-triple-budget", "triple"]] as const)
+      .filter(([flag]) => takeFlag(args, flag));
     if (contextFiles && inlineContext) throw new Error("Choose --context-files or --no-context-files");
-    if (tripleBudget && standardBudget) throw new Error("Choose --context-triple-budget or --standard-context-budget");
+    if (budgets.length > 1) throw new Error("Choose one of --web-context-budget, --standard-context-budget or --context-triple-budget");
     rejectContextWindowOptions(takeOption(args, "--fast-context-window"), takeOption(args, "--standard-context-window"));
     if (args.length > 0) throw new Error(`Unknown DEV setup arguments: ${args.join(" ")}`);
     const result = await setupDevProfile({
@@ -435,7 +436,7 @@ export async function runDevCommand(args: string[]): Promise<void> {
         ? { browserInteractionMode: manualBrowserInteraction ? "manual" : "automatic" }
         : {}),
       ...(contextFiles || inlineContext ? { experimentalContextFiles: contextFiles } : {}),
-      ...(tripleBudget || standardBudget ? { experimentalContextTripleBudget: tripleBudget } : {}),
+      ...(budgets[0] ? { contextBudget: budgets[0][1] } : {}),
       ...(skillAttachments || inlineSkills ? { experimentalSkillAttachments: skillAttachments } : {}),
       ...(freshConversation || retainedConversation ? { experimentalFreshConversationPerTurn: freshConversation } : {}),
       ...(savedChats || temporaryChats ? { useSavedChats: savedChats } : {}),

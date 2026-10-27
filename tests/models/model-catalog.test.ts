@@ -80,6 +80,7 @@ describe("native /models augmentation", () => {
     config.subagentProtocol = "native";
     config.extraHighAvailable = true;
     config.proAvailable = true;
+    config.contextBudget = "standard";
     const result = augmentNativeModelCatalog(native, config);
     const models = result.models as Array<Record<string, unknown>>;
     const originalModels = nativeSnapshot.models as Array<Record<string, unknown>>;
@@ -199,6 +200,7 @@ describe("native /models augmentation", () => {
     config.subagentProtocol = "native";
     config.proAvailable = false;
     config.extraHighAvailable = true;
+    config.contextBudget = "standard";
     const polluted = source();
     (polluted.models as unknown[]).push(
       { slug: "chatgpt-web/gpt-5.6-sol", display_name: "legacy generic route" },
@@ -405,7 +407,7 @@ describe("native /models augmentation", () => {
 
 test("both GPT families share the unified standard and triple context policies without expanding message transport", () => {
   for (const proAvailable of [false, true]) {
-    const standard = { ...defaultConfig("native-tools"), solAvailable: true, proAvailable, extraHighAvailable: true };
+    const standard = { ...defaultConfig("native-tools"), contextBudget: "standard" as const, solAvailable: true, proAvailable, extraHighAvailable: true };
     const triple = { ...standard, experimentalContextFiles: true, experimentalContextTripleBudget: true };
     const standardRows = augmentNativeModelCatalog(source(), standard).models as Array<Record<string, any>>;
     const tripleRows = augmentNativeModelCatalog(source(), triple).models as Array<Record<string, any>>;
@@ -428,6 +430,23 @@ test("both GPT families share the unified standard and triple context policies w
         expect(resolveChatGptWebTransportLimits(route.backendModel, route.adapterEffort, triple))
           .toEqual(resolveChatGptWebTransportLimits(route.backendModel, route.adapterEffort, standard));
       }
+    }
+  }
+});
+
+test("the default web-safe budget publishes measured one-message windows per account and tier", () => {
+  for (const proAvailable of [false, true]) {
+    const config = { ...defaultConfig("native-tools"), solAvailable: true, proAvailable, extraHighAvailable: true };
+    expect(config.contextBudget).toBe("web");
+    const rows = augmentNativeModelCatalog(source(), config).models as Array<Record<string, any>>;
+    for (const family of ["5.6", "6"]) {
+      const instant = rows.find(row => row.slug === "chatgpt-web/gpt-" + family + "-sol-instant")!;
+      const sol = rows.find(row => row.slug === "chatgpt-web/gpt-" + family + "-sol")!;
+      expect([instant.context_window, instant.auto_compact_token_limit]).toEqual(proAvailable ? [111_193, 95_000] : [41_000, 32_000]);
+      expect([sol.context_window, sol.auto_compact_token_limit]).toEqual(proAvailable ? [111_193, 95_000] : [90_000, 80_000]);
+      const pro = rows.find(row => row.slug === "chatgpt-web/gpt-" + family + "-pro");
+      if (proAvailable) expect([pro!.context_window, pro!.auto_compact_token_limit]).toEqual([112_193, 95_000]);
+      else expect(pro).toBeUndefined();
     }
   }
 });

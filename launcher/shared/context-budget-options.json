@@ -2,5 +2,18 @@
   "defaults": { "fast": 80000, "standard": 272000 },
   "effectivePercent": 95,
   "compactPercent": 90,
-  "tripleMultiplier": 3
+  "tripleMultiplier": 3,
+  "budgets": ["web", "standard", "triple"],
+  "defaultBudget": "web",
+  "web": {
+    "plus": {
+      "fast": { "window": 41000, "compact": 32000 },
+      "standard": { "window": 90000, "compact": 80000 }
+    },
+    "pro": {
+      "fast": { "window": 111193, "compact": 95000 },
+      "standard": { "window": 111193, "compact": 95000 },
+      "pro": { "window": 112193, "compact": 95000 }
+    }
+  }
 }

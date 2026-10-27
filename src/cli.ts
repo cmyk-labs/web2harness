@@ -94,8 +94,9 @@ Setup options:
   --auto-approve-tool-calls    Opt in to per-call browser clicks on "Allow once" prompts
   --context-files              Send large context as one file (experimental)
   --no-context-files           Send context inline
-  --context-triple-budget      Opt into triple context and compaction budgets
-  --standard-context-budget    Keep normal budgets (default)
+  --web-context-budget         Compact before one browser message fills (default)
+  --standard-context-budget    Use the native Codex context window
+  --context-triple-budget      Opt into three times the native window (requires context files)
   --fresh-conversation         Start each automatic turn in a fresh browser chat
   --retained-conversation      Reuse the browser chat between turns (default)
   --saved-chats                Keep task conversations in ChatGPT history
@@ -342,10 +343,10 @@ async function setupCommand(args: string[]): Promise<void> {
   const inlineContext = takeFlag(args, "--no-context-files");
   if (contextFiles && inlineContext) throw new Error("Choose --context-files or --no-context-files");
   if (contextFiles || inlineContext) options.experimentalContextFiles = contextFiles;
-  const tripleContext = takeFlag(args, "--context-triple-budget");
-  const standardContext = takeFlag(args, "--standard-context-budget");
-  if (tripleContext && standardContext) throw new Error("Choose --context-triple-budget or --standard-context-budget");
-  if (tripleContext || standardContext) options.experimentalContextTripleBudget = tripleContext;
+  const budgets = ([["--web-context-budget", "web"], ["--standard-context-budget", "standard"], ["--context-triple-budget", "triple"]] as const)
+    .filter(([flag]) => takeFlag(args, flag));
+  if (budgets.length > 1) throw new Error("Choose one of --web-context-budget, --standard-context-budget or --context-triple-budget");
+  if (budgets[0]) options.contextBudget = budgets[0][1];
   rejectContextWindowOptions(takeOption(args, "--fast-context-window"), takeOption(args, "--standard-context-window"));
   if (skillAttachments || inlineSkills) options.experimentalSkillAttachments = skillAttachments;
   const zeroRiskPro = takeFlag(args, "--zero-risk-pro");

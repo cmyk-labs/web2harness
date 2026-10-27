@@ -97,6 +97,8 @@ export interface AppConfig {
   contextWindowSources: import("../launcher/shared/context-budgets.cjs").ContextWindowSources;
   experimentalContextFiles: boolean;
   experimentalContextTripleBudget: boolean;
+  /** Web-safe by default; standard follows the native Codex window and triple is three times it. */
+  contextBudget: import("../launcher/shared/context-budget-values").ContextBudget;
   experimentalSkillAttachments: boolean;
   experimentalFreshConversationPerTurn: boolean;
   useSavedChats: boolean;
@@ -236,6 +238,7 @@ export function defaultConfig(mode: RuntimeMode = "native-tools"): AppConfig {
     contextPreferenceSources: { files: "default", budget: "default" },
     ...normalizeContextWindows(),
     experimentalContextTripleBudget: false,
+    contextBudget: "web",
     experimentalSkillAttachments: false,
     experimentalFreshConversationPerTurn: false,
     useSavedChats: false,
@@ -550,7 +553,7 @@ function parseConfig(value: unknown, path: string): AppConfig {
   if (parsed.experimentalContextTripleBudget !== undefined && typeof parsed.experimentalContextTripleBudget !== "boolean") {
     throw new Error(`Invalid experimentalContextTripleBudget in ${path}`);
   }
-  const { experimentalContextFiles, experimentalContextTripleBudget, contextPreferenceSources, contextWindows, contextWindowSources } =
+  const { experimentalContextFiles, experimentalContextTripleBudget, contextBudget, contextPreferenceSources, contextWindows, contextWindowSources } =
     normalizeContextPreferences({ ...parsed, browserInteractionMode, solAvailable });
   delete legacy.experimentalBiggerContext;
   const zeroRiskProEnabled = parsed.zeroRiskProEnabled === true;
@@ -574,6 +577,7 @@ function parseConfig(value: unknown, path: string): AppConfig {
     proAvailable,
     experimentalContextFiles,
     experimentalContextTripleBudget,
+    contextBudget,
     contextPreferenceSources,
     contextWindows,
     contextWindowSources,
@@ -643,6 +647,7 @@ export function providerConfig(config: AppConfig): CodexProviderConfig {
       proAvailable: manual ? false : config.proAvailable,
       experimentalContextFiles: manual ? false : config.experimentalContextFiles,
       experimentalContextTripleBudget: !manual && config.experimentalContextFiles && config.experimentalContextTripleBudget,
+      contextBudget: config.contextBudget,
       contextWindows: normalizeContextWindows(config).contextWindows,
       experimentalSkillAttachments: manual ? false : config.experimentalSkillAttachments,
       experimentalFreshConversationPerTurn: !manual && config.experimentalFreshConversationPerTurn === true,

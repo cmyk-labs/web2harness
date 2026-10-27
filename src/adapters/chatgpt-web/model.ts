@@ -21,6 +21,7 @@ export interface ChatGptWebCapabilities {
   proAvailable: boolean;
   experimentalContextFiles?: boolean;
   experimentalContextTripleBudget?: boolean;
+  contextBudget?: import("../../../launcher/shared/context-budget-values").ContextBudget;
   contextWindows?: import("../../../launcher/shared/context-budgets.cjs").ContextWindows;
 }
 

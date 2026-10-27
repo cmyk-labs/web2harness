@@ -60,7 +60,7 @@ export interface SetupOptions {
   forceLogin?: boolean;
   autoApproveToolCalls?: boolean;
   experimentalContextFiles?: boolean;
-  experimentalContextTripleBudget?: boolean;
+  contextBudget?: import("../launcher/shared/context-budget-values").ContextBudget;
   /** Retired input, retained only to reject stale callers explicitly. */
   contextWindowEdits?: unknown;
   experimentalSkillAttachments?: boolean;
@@ -160,6 +160,7 @@ function meaningfulRuntimeChange(before: AppConfig, after: AppConfig): boolean {
     proAvailable: before.proAvailable,
     experimentalContextFiles: before.experimentalContextFiles,
     experimentalContextTripleBudget: before.experimentalContextTripleBudget,
+    contextBudget: before.contextBudget,
     experimentalSkillAttachments: before.experimentalSkillAttachments,
     experimentalFreshConversationPerTurn: before.experimentalFreshConversationPerTurn,
     useSavedChats: before.useSavedChats,
@@ -194,6 +195,7 @@ function meaningfulRuntimeChange(before: AppConfig, after: AppConfig): boolean {
     proAvailable: after.proAvailable,
     experimentalContextFiles: after.experimentalContextFiles,
     experimentalContextTripleBudget: after.experimentalContextTripleBudget,
+    contextBudget: after.contextBudget,
     experimentalSkillAttachments: after.experimentalSkillAttachments,
     experimentalFreshConversationPerTurn: after.experimentalFreshConversationPerTurn,
     useSavedChats: after.useSavedChats,
@@ -308,16 +310,19 @@ function baseConfig(
     config.experimentalContextFiles = options.experimentalContextFiles;
     config.contextPreferenceSources = { files: "user", budget: config.contextPreferenceSources?.budget ?? "default" };
   }
-  if (options.experimentalContextTripleBudget === true && !config.experimentalContextFiles) {
+  if (options.contextBudget === "triple" && !config.experimentalContextFiles) {
     throw new Error("Enable Context as File before selecting its triple context budget");
   }
-  if (options.experimentalContextTripleBudget !== undefined) {
-    config.experimentalContextTripleBudget = options.experimentalContextTripleBudget;
+  if (options.contextBudget !== undefined) {
+    config.contextBudget = options.contextBudget;
+    config.experimentalContextTripleBudget = options.contextBudget === "triple";
     config.contextPreferenceSources = { files: config.contextPreferenceSources?.files ?? "default", budget: "user" };
   }
   rejectContextWindowEdits(options.contextWindowEdits);
-  if (!config.experimentalContextFiles) {
-    if (config.experimentalContextTripleBudget) config.contextPreferenceSources = { files: config.contextPreferenceSources?.files ?? "default", budget: "default" };
+  if (!config.experimentalContextFiles && config.contextBudget === "triple") {
+    // Without file transport the triple budget returns to the default budget and its provenance.
+    config.contextPreferenceSources = { files: config.contextPreferenceSources?.files ?? "default", budget: "default" };
+    config.contextBudget = "web";
     config.experimentalContextTripleBudget = false;
   }
   if (options.zeroRiskProEnabled !== undefined) {
@@ -348,8 +353,9 @@ function baseConfig(
     if (config.browserHost !== "launcher") {
       throw new Error("Zero Risk requires the Launcher; pass --browser-host-descriptor from the running Launcher");
     }
-    config.contextPreferenceSources = { files: config.experimentalContextFiles ? "default" : config.contextPreferenceSources?.files ?? "default", budget: config.experimentalContextTripleBudget ? "default" : config.contextPreferenceSources?.budget ?? "default" };
+    config.contextPreferenceSources = { files: config.experimentalContextFiles ? "default" : config.contextPreferenceSources?.files ?? "default", budget: config.contextBudget === "triple" ? "default" : config.contextPreferenceSources?.budget ?? "default" };
     config.experimentalContextFiles = false;
+    if (config.contextBudget === "triple") config.contextBudget = "web";
     config.experimentalContextTripleBudget = false;
     config.experimentalSkillAttachments = false;
   }

@@ -41,16 +41,16 @@ test("Context as File defaults on with standard budget and respects only sourced
       homeDirectory: root,
       environment: { WEB2HARNESS_DEV_HOME: join(root, "dev") },
     });
-    expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: false });
+    expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: false, contextBudget: "web" });
     mkdirSync(paths.home, { recursive: true });
     writeFileSync(paths.configPath, JSON.stringify({
       version: 3,
       experimentalBiggerContext: true,
     }));
-    expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: false });
+    expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: false, contextBudget: "web" });
     for (const version of [4, 5]) {
       writeFileSync(paths.configPath, JSON.stringify({ version, experimentalContextFiles: true, experimentalContextTripleBudget: true, contextPreferenceSources: { files: "user", budget: "user" } }));
-      expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: true });
+      expect(readDevChatExperimentalFeatures(paths)).toEqual({ contextFiles: true, contextTripleBudget: true, contextBudget: "triple" });
     }
     writeFileSync(paths.configPath, JSON.stringify({
       version: 3,

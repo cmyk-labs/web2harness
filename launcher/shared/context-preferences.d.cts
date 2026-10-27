@@ -7,5 +7,6 @@ export function normalizeContextPreferences<T extends object>(config: T): T & {
   contextWindowSources: import("./context-budgets.cjs").ContextWindowSources;
   experimentalContextFiles: boolean;
   experimentalContextTripleBudget: boolean;
+  contextBudget: import("./context-budget-values").ContextBudget;
   contextPreferenceSources: ContextPreferenceSources;
 };

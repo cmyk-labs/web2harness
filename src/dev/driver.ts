@@ -403,6 +403,7 @@ export function createLauncherDevAdapter(
       useSavedChats: config.useSavedChats,
       experimentalContextFiles: config.experimentalContextFiles,
       experimentalContextTripleBudget: config.experimentalContextFiles && config.experimentalContextTripleBudget,
+      contextBudget: config.contextBudget,
       contextWindows: { ...config.contextWindows },
     },
   }, { broker });

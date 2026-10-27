@@ -345,6 +345,8 @@ export interface CodexProviderConfig {
     /** Experimental transport: adapt one context across one, two, or six ChatGPT messages. */
     experimentalContextFiles?: boolean;
     experimentalContextTripleBudget?: boolean;
+    /** Selected context budget: web-safe (default), standard (native Codex window) or triple. */
+    contextBudget?: import("../launcher/shared/context-budget-values").ContextBudget;
     contextWindows?: import("../launcher/shared/context-budgets.cjs").ContextWindows;
     experimentalSkillAttachments?: boolean;
     /** Explicitly rebuild each automatic turn in a fresh browser conversation. */

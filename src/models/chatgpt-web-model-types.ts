@@ -60,6 +60,8 @@ export interface ChatGptWebAccountCapabilities {
   proAvailable: boolean;
   experimentalContextFiles?: boolean;
   experimentalContextTripleBudget?: boolean;
+  /** Selected budget; absent means the standard budget so legacy capability objects keep their limits. */
+  contextBudget?: import("../../launcher/shared/context-budget-values").ContextBudget;
   browserInteractionMode?: "automatic" | "manual";
   zeroRiskProEnabled?: boolean;
 }

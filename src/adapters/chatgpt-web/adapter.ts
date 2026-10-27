@@ -38,6 +38,7 @@ import { ChatGptBrowserWorker } from "./browser/browser-worker";
 import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity, priorChatGptAbortedTurnIds } from "./prompt/environment";
 import { CHATGPT_WEB_LUNA_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { handoffProtocol } from "../../../launcher/shared/handoff-protocol.cjs";
+import { isContextBudget } from "../../../launcher/shared/context-budget-values";
 import { nativeToolCorrections } from "./tools/native-tool-corrections";
 import {
   parseNativeToolCallReply,
@@ -422,6 +423,10 @@ export function createChatGptWebAdapter(
   if (experimentalContextTripleBudget !== undefined && typeof experimentalContextTripleBudget !== "boolean") {
     throw new Error("ChatGPT triple context budget preference must be a boolean");
   }
+  const contextBudget = provider.chatgptWeb?.contextBudget;
+  if (contextBudget !== undefined && !isContextBudget(contextBudget)) {
+    throw new Error("ChatGPT context budget must be web, standard or triple");
+  }
   const configuredCapabilities: ChatGptWebCapabilities = {
     localToolsEnabled: provider.chatgptWeb?.localToolsEnabled === true,
     nativeToolsEnabled: provider.chatgptWeb?.nativeToolsEnabled === true,
@@ -430,6 +435,7 @@ export function createChatGptWebAdapter(
     proAvailable: provider.chatgptWeb?.proAvailable === true,
     experimentalContextFiles: experimentalContextFiles === true,
     experimentalContextTripleBudget: experimentalContextTripleBudget === true,
+    ...(contextBudget ? { contextBudget } : {}),
     ...(provider.chatgptWeb?.contextWindows ? { contextWindows: { ...provider.chatgptWeb.contextWindows } } : {}),
   };
   const manualInteraction = provider.chatgptWeb?.browserInteractionMode === "manual";
