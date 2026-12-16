@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Web2Harness 授权签发工具</title>
+  <link rel="stylesheet" href="theme.css">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="toolbar" role="toolbar" aria-label="密钥管理">
+    <button id="select-key" data-native>打开私钥…</button>
+    <button id="new-key" data-native>新建密钥…</button>
+    <span class="toolbar-separator"></span>
+    <button id="help">使用说明</button>
+  </div>
+  <div id="desktop-error" class="desktop-error" role="alert" hidden>请双击 Web2Harness-LicenseIssuer.exe 打开此工具。浏览器直接打开页面无法签发授权。</div>
+  <main>
+    <fieldset>
+      <legend>签发密钥</legend>
+      <div class="form-row"><label for="key-file">私钥文件</label><input id="key-file" readonly placeholder="请打开已有私钥，或新建一组密钥"></div>
+      <div class="form-row"><span></span><span id="key-status" class="hint">尚未选择密钥</span></div>
+      <div class="form-row"><label for="password">私钥密码</label><input id="password" type="password" autocomplete="off" placeholder="输入这份私钥的密码" data-native></div>
+    </fieldset>
+    <fieldset>
+      <legend>客户授权</legend>
+      <div class="form-row align-top"><label for="device">设备码</label><div class="device-entry"><textarea id="device" rows="2" spellcheck="false" placeholder="粘贴客户提供的 W2D1-WIN-… 设备码" data-native></textarea><button id="device-help">获取方式…</button></div></div>
+      <div class="form-row"><label for="validity">有效期</label><div class="duration-row"><select id="validity" data-native><option value="permanent">永久</option><option value="days">按天</option><option value="months">按月</option></select><input id="amount" aria-label="有效期数量" type="number" min="1" step="1" value="1" disabled data-native><span id="amount-unit" class="hint">无需填写数量</span></div></div>
+      <div class="form-row"><span>预计到期</span><output id="preview">永久</output></div>
+      <div class="form-row"><label for="note">内部备注</label><input id="note" maxlength="2000" placeholder="选填，如客户名称、订单号；仅保存在本地记录中" data-native></div>
+      <div class="form-row"><span></span><div class="form-actions"><button class="primary" id="issue" disabled data-native>生成授权码</button><span class="hint">从签发时刻起计算有效期</span></div></div>
+    </fieldset>
+    <fieldset id="result">
+      <legend>签发结果</legend>
+      <textarea id="code" aria-label="生成的授权码" rows="4" readonly spellcheck="false" placeholder="生成后，将此授权码交给客户。"></textarea>
+      <div class="result-actions"><span id="issued-expiry" class="hint">尚未生成授权</span><div><button id="copy" disabled data-native>复制授权码</button><button id="save" disabled data-native>保存文件…</button></div></div>
+    </fieldset>
+  </main>
+  <footer class="statusbar"><span id="message" role="status" aria-live="polite">就绪。请选择签发密钥。</span><span>离线签发</span></footer>
+  <dialog id="new-key-dialog" aria-labelledby="new-key-title">
+    <form id="new-key-form">
+      <h2 id="new-key-title">新建签发密钥</h2>
+      <p class="dialog-intro">一组密钥可重复为多个客户签发授权。</p>
+      <div class="form-row"><label for="key-id">密钥编号</label><input id="key-id" value="publisher-1" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" autocomplete="off" data-native></div>
+      <div class="form-row"><label for="purpose">用途</label><select id="purpose" data-native><option value="production">正式发行</option><option value="development">开发测试</option></select></div>
+      <div class="form-row"><label for="new-password">设置密码</label><input id="new-password" type="password" minlength="16" required autocomplete="new-password" data-native></div>
+      <div class="form-row"><label for="confirm-password">确认密码</label><input id="confirm-password" type="password" minlength="16" required autocomplete="new-password" data-native></div>
+      <p class="hint">密码至少 16 位。私钥和密码请分别备份；配套公钥用于构建客户端。</p>
+      <p id="create-message" class="dialog-message" role="status"></p>
+      <div class="dialog-buttons"><button type="button" data-close="new-key-dialog">取消</button><button class="primary" id="initialize" type="submit" data-native>选择目录并创建…</button></div>
+    </form>
+  </dialog>
+  <dialog id="device-dialog" aria-labelledby="device-title">
+    <h2 id="device-title">获取客户设备码</h2>
+    <p>让客户在自己的电脑上运行以下命令，将完整输出发给你。</p>
+    <label>未安装客户端：先发送设备码工具，在工具目录打开 PowerShell</label>
+    <div class="command-row"><code>.\Web2Harness-DeviceCode.exe</code><button data-device-command="standalone" data-native>复制命令</button></div>
+    <label>已安装并可使用 web2harness 命令</label>
+    <div class="command-row"><code>web2harness license device</code><button data-device-command="installed" data-native>复制命令</button></div>
+    <p id="device-command-status" class="dialog-message" role="status"></p>
+    <div class="dialog-buttons"><button data-close="device-dialog">关闭</button></div>
+  </dialog>
+  <dialog id="help-dialog" aria-labelledby="help-title">
+    <h2 id="help-title">签发流程</h2>
+    <ol><li>首次创建密钥，将配套公钥用于客户端构建。</li><li>打开这份私钥，填写密码、客户设备码和有效期。</li><li>生成授权码，复制或保存后交给客户激活。</li></ol>
+    <p>私钥与密码由你保管，客户只接收授权码。</p>
+    <div class="dialog-buttons"><button data-close="help-dialog">关闭</button></div>
+  </dialog>
+  <script src="renderer.js"></script>
+</body>
+</html>

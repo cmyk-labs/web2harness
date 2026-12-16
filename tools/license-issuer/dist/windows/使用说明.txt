@@ -1,0 +1,6 @@
+Web2Harness 授权签发工具（Windows x64）
+
+双击 Web2Harness-LicenseIssuer.exe 即可运行，无需安装 Bun 或 Node.js。
+仅供发行方使用，请勿交给客户。私钥不包含在程序中。
+首次新建密钥，之后打开私钥，填写客户设备码及有效期并生成授权。
+可在“获取方式”中复制客户设备码命令。

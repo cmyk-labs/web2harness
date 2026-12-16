@@ -1,0 +1,98 @@
+import { _electron as electron } from "playwright-core";
+import { randomBytes, randomUUID, verify } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const tool = dirname(fileURLToPath(import.meta.url));
+const root = resolve(tool, "../..");
+const evidence = join(tool, "dist", `gui-smoke-${randomUUID()}`);
+mkdirSync(evidence, { recursive: true });
+const password = randomBytes(32).toString("base64url");
+const corePath = join(tool, "dist", "issuer-core.mjs");
+const core = await import(pathToFileURL(corePath).href);
+const packagedPath = process.argv[2];
+const env = { ...process.env, WEB2HARNESS_ISSUER_CORE: packagedPath ? join(evidence, "must-not-be-loaded.mjs") : corePath, WEB2HARNESS_ISSUER_DATA: join(evidence, "profile") };
+delete env.ELECTRON_RUN_AS_NODE;
+const app = await electron.launch({ executablePath: packagedPath || join(root, "launcher", "node_modules", "electron", "dist", "electron.exe"), args: packagedPath ? [] : [join(tool, "main.cjs")], env });
+const errors = [], passed = [];
+const check = (condition, label) => { if (!condition) throw new Error(label); passed.push(label); };
+try {
+  const page = await app.firstWindow();
+  page.on("pageerror", error => errors.push(error.message));
+  await page.locator("#key-status").waitFor();
+  check(await page.locator("#desktop-error").isHidden(), "桌面接口加载成功");
+  if (packagedPath) check(await app.evaluate(({ app }) => app.isPackaged), "实际打包程序运行，忽略外部签发核心路径");
+  check(await page.locator("#validity").inputValue() === "permanent" && await page.locator("#issue").isDisabled(), "默认永久，选择密钥前不能签发");
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.documentElement.scrollHeight <= innerHeight), "默认窗口完整显示，无页面滚动条");
+  await page.screenshot({ path: join(evidence, "issuer.png") });
+  await app.evaluate(({ clipboard, dialog }, directory) => {
+    globalThis.__copied = [];
+    clipboard.writeText = text => globalThis.__copied.push(text);
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [directory] });
+  }, evidence);
+  await page.locator("#device-help").click();
+  for (const kind of ["standalone", "installed"]) {
+    await page.locator(`[data-device-command="${kind}"]`).click();
+    await page.waitForFunction(() => !document.querySelector("[data-device-command]").disabled);
+  }
+  const commands = await app.evaluate(() => globalThis.__copied);
+  check(JSON.stringify(commands) === JSON.stringify([".\\Web2Harness-DeviceCode.exe", "web2harness license device"]), "设备码命令复制准确，测试未改动系统剪贴板");
+  await page.screenshot({ path: join(evidence, "device-help.png") });
+  await page.locator('[data-close="device-dialog"]').click();
+  await page.locator("#new-key").click();
+  await page.locator("#key-id").fill("gui-test");
+  await page.locator("#purpose").selectOption("development");
+  await page.locator("#new-password").fill(password);
+  await page.locator("#confirm-password").fill("different-password-1234");
+  await page.locator("#initialize").click();
+  await page.locator("#create-message").filter({ hasText: "不一致" }).waitFor();
+  check(!existsSync(join(evidence, "issuer-gui-test")), "两次密码不一致时不创建密钥");
+  await page.locator("#confirm-password").fill(password);
+  await page.screenshot({ path: join(evidence, "new-key.png") });
+  await page.locator("#initialize").click();
+  await page.locator("#new-key-dialog").waitFor({ state: "hidden" });
+  const keyDirectory = join(evidence, "issuer-gui-test");
+  const manifest = JSON.parse(readFileSync(join(keyDirectory, "public-keys.json"), "utf8"));
+  check(readFileSync(join(keyDirectory, "signing-private.pem"), "utf8").startsWith("-----BEGIN ENCRYPTED PRIVATE KEY-----"), "界面创建加密开发密钥");
+  check(await page.locator("#new-password").inputValue() === "" && await page.locator("#confirm-password").inputValue() === "", "创建后清空密码");
+  const deviceCode = `W2D1-WIN-${"a".repeat(64)}`;
+  await page.locator("#device").fill(deviceCode);
+  let lastCode;
+  for (const kind of ["permanent", "days", "months"]) {
+    await page.locator("#validity").selectOption(kind);
+    if (kind !== "permanent") await page.locator("#amount").fill("2");
+    await page.locator("#password").fill(password);
+    await page.locator("#issue").click();
+    await page.waitForFunction(() => document.getElementById("password").value === "" && !document.getElementById("issue").disabled);
+    const code = await page.locator("#code").inputValue();
+    const [, raw, signature] = code.split(".");
+    check(raw && signature && verify(null, Buffer.concat([Buffer.from("web2harness:offline-license:v1\0"), Buffer.from(raw, "base64url")]), manifest.keys["gui-test"], Buffer.from(signature, "base64url")), `${kind}：授权签名有效`);
+    const payload = JSON.parse(Buffer.from(raw, "base64url"));
+    check(payload.deviceCode === deviceCode && (kind === "permanent" ? payload.expiresAt === null : Date.parse(payload.expiresAt) > Date.now()), `${kind}：设备和有效期正确`);
+    lastCode = code;
+  }
+  await page.locator("#copy").click();
+  await page.waitForFunction(() => !document.getElementById("copy").disabled);
+  check(await app.evaluate(() => globalThis.__copied.at(-1)) === lastCode, "页面授权码可完整复制");
+  const saved = join(evidence, "saved-license.w2h");
+  await app.evaluate(({ dialog }, file) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: file }); }, saved);
+  await page.locator("#save").click();
+  await page.waitForFunction(() => !document.getElementById("save").disabled);
+  check(readFileSync(saved, "utf8").trim() === lastCode, "授权文件保存成功");
+  await page.screenshot({ path: join(evidence, "issued.png") });
+  await page.locator("#password").fill("incorrect");
+  await page.locator("#issue").click();
+  await page.locator("#message").filter({ hasText: "密码错误" }).waitFor();
+  check(await page.locator("#copy").isDisabled() && await page.locator("#code").inputValue() === "", "错误密码显示中文提示，不保留上次结果供误发");
+  await app.evaluate(({ dialog }, file) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }); }, join(keyDirectory, "signing-private.pem"));
+  await page.locator("#select-key").click();
+  await page.waitForFunction(() => !document.getElementById("select-key").disabled);
+  check((await page.locator("#key-file").inputValue()).endsWith("signing-private.pem"), "可重新打开已有密钥");
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(740,730));
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "最小窗口无横向溢出");
+  await page.screenshot({ path: join(evidence, "minimum.png") });
+  check(errors.length === 0, "无页面脚本错误");
+  writeFileSync(join(evidence, "results.json"), JSON.stringify({ packaged: Boolean(packagedPath), passed, errors }, null, 2));
+  console.log(JSON.stringify({ evidence, passed, errors }));
+} finally { await app.close(); }

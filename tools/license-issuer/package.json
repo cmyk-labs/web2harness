@@ -1,0 +1,14 @@
+{
+  "name": "web2harness-private-license-issuer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run start.ts",
+    "build": "bun run build.ts",
+    "package:win": "bun run build.ts && node render-icon.mjs && node package.cjs",
+    "test": "bun test ./tests",
+    "typecheck": "bun x --no-install --bun tsc --noEmit"
+  },
+  "dependencies": { "luxon": "3.7.2" },
+  "devDependencies": { "@types/luxon": "3.7.6", "@types/bun": "1.4.0", "typescript": "5.9.3" }
+}
