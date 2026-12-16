@@ -1,47 +1,41 @@
 ## 简体中文
 
-Web2Harness 2.5.6（`v2.5.6`）补齐中文模型档位识别，开放未授权时的参数配置，并改进附件与响应事件兼容。
+Web2Harness 2.6.0（`v2.6.0`）改进了长任务的上下文传递、桌面退出和原生工具交付。
 
-- **中文模型档位**：将“即时／中／高／极高”正确识别为 low／medium／high／xhigh，继续严格核对所选模型家族和档位。
-- **配置与授权**：授权码缺失或失效时，偏好设置和运行参数仍可编辑、保存及恢复默认。需要运行时支持的设置暂存，恢复有效授权并就绪后可在空闲时显式应用；执行任务、服务操作和应用设置仍受授权检查。
-- **窗口与启动文案**：明确“关闭窗口后在后台运行”“自动任务开始时显示内置浏览器”和“开机启动（登录后）”。自启动发生在用户登录系统后，任务仍需有效授权。
-- **附件识别**：识别附件身份时兼容悬停前隐藏的移除按钮，仍要求外层卡片可见且唯一，实际删除保留正常可操作性检查。
-- **响应事件**：兼容五类已知元数据路径的顶层无值 `remove`，同步诊断保留与回放；未知路径、身份冲突及缺失完成证据仍拒绝。
+- **长上下文**　自动交互会将超出单条消息容量的上下文分段发送，逐段确认后再提交任务。无法分段时，按用户设置使用上下文文件兜底。原生压缩会保留任务目标和已委派任务的信息。
+- **桌面与安装**　上下文和会话设置可一次应用。退出时显示清理进度，必要时可强制退出。安装和升级减少了逐文件校验及重复迁移快捷方式的开销。
+- **模型与工具**　后台标签创建和复用减少了焦点干扰。发送前若确认模型菜单意外关闭或重建，可恢复一次并重新核验模型与档位。迟到的有效模型目录允许相同请求短时复用一次。
+- **响应与依赖**　改进 Pro 回答从响应流转到页面核验时的处理、工具结果交付与连接中断诊断。更新桌面依赖，修复 semver 范围解析问题。
 
 ### 验证范围与已知限制
 
-候选已完成针对性单元、界面及隔离认证DEV验证。新的独立主会话实际委派三个GPT-6（Web）高子agent并自行汇总：70次请求全部原生交付，70次模型档位检查匹配，三份子报告和主报告均完整返回。版本准备仅更改版本与发布元数据，复用该实现的验收证据。完整源码验证、依赖审计、五目标原生构建和新包完整性以对应发布工作流结果为准；跳过与未执行项不计通过。
+Windows 隔离 DEV 中，GPT-6 (Web) 高档位单主任务完成了读取、原生补丁、命令断言和最终回复。4 次请求全部交付，6 次模型选择全部通过。启动预检首次刷新模型目录超时，重读后取得正确元数据。若 Codex 提示使用默认模型元数据，请先刷新目录或重启受影响的客户端。
 
-发布前Windows CI暴露Zero Risk三轮集成用例超过默认5秒时限、收尾影响下一用例的问题；该用例组改用30秒有限测试预算，保留全部断言，产品等待时限和执行行为不变。原失败和后续验证分别保留。
-
-**以下审查问题尚未在本版本修复：** 应用待保存设置时可能与新任务入队交错；热应用失败后持久配置与运行组件可能不一致；响应数组补丁对等于数组长度的删除／替换索引校验不足。前两项为尚待故障注入确认的风险，第三项已由源码复核。请在确认任务空闲、暂停外部新任务提交后应用设置；若显示应用失败，先检查运行状态及诊断，再在空闲时明确重试，不将“保存成功”当作“全部运行组件已应用”。这些操作提示不代表上述风险已经消除。
-
-历史附件超时及不支持响应事件的原始载荷不完整，本次修复针对独立复现的实现缺口，不宣称证明所有历史故障的唯一根因。审核agent的工具查询错误、环境限制及此前验收失败继续留档。本轮没有重新执行MCP／Zero Risk全组合、人工安装／升级／卸载、系统登录自启动或其它操作系统的认证验收；CI包冒烟不替代这些检查。
-
-遇到问题时记录版本和时间，通过“用量与诊断 → 日志 → 导出诊断包”保留现场。未知发送状态应先检查再明确恢复，避免盲目重发。
-
-发布目标为Windows x64、macOS arm64/x64、Linux x64/arm64的七个包及`checksums.txt`。Windows无证书签名；macOS为ad-hoc签名，未作Developer ID签名或公证。
+中高难度三子任务复测仍待完成。Electron 连续测试曾出现输入保护层可见性断言失败。未完成本版本的真实安装、升级、卸载及跨平台账号验收。Windows 安装包未签名，macOS 使用临时签名，未进行 Developer ID 签名或公证。
 
 ## English
 
-Web2Harness 2.5.6 (`v2.5.6`) recognizes Chinese model-effort labels, permits configuration without a valid license, and improves attachment and response-event compatibility.
+Web2Harness 2.6.0 (`v2.6.0`) improves context transfer for long tasks, desktop shutdown and native tool delivery.
 
-- **Chinese effort labels**: Recognize 即时／中／高／极高 as low／medium／high／xhigh while retaining strict checks of the selected model family and effort.
-- **Configuration and licensing**: Preferences and Runtime parameters remain editable, saveable and resettable when a license is missing or invalid. Settings that require a ready runtime are saved for explicit idle application after authorization and setup; task execution, service operations and applying settings remain license-gated.
-- **Window and startup labels**: Clarify background operation after window close, showing the embedded browser when automatic tasks start, and startup after signing in to the computer. Starting the app at sign-in does not remove task licensing requirements.
-- **Attachment identification**: Include remove controls hidden until hover when identifying a visible, unique attachment card. Actual removal retains normal actionability checks.
-- **Response events**: Accept top-level valueless `remove` only for five known metadata paths, with matching evidence retention and replay. Unknown paths, identity conflicts and missing completion evidence remain rejected.
+- **Long conversations.** Automatic interaction sends large contexts in stages and waits for each acknowledgment before submitting the task. When staging is unavailable, the context file fallback follows your settings. Native compaction retains goals and delegated task information.
+- **Desktop and installation.** Apply context and conversation settings together. The launcher shows shutdown progress and offers a force quit option. Installation and upgrades reduce repeated file checks and shortcut migration.
+- **Models and tools.** Background tabs avoid unnecessary focus changes. If the model picker closes or is rebuilt during a read, selection can recover once and must verify the requested model and effort again. An identical request can briefly reuse a validated late model catalog once.
+- **Responses and dependencies.** Improves page verification after a Pro stream handoff, tool delivery and diagnostics for interrupted connections. Updates desktop dependencies to address the semver range parsing advisory.
 
-### Validation scope and known limitations
+### Validation and known limitations
 
-The candidate completed focused unit, UI and isolated authenticated DEV checks. A new independent main session delegated three GPT-6 (Web) high agents and aggregated their results: all 70 requests were delivered natively, all 70 model/effort checks matched, and all three child reports plus the main report arrived completely. Version preparation changes only version and release metadata and reuses acceptance evidence for the same implementation. Full source verification, dependency audits, five native build targets and new-package integrity are established by the release workflow results; skipped and unexecuted checks are not passes.
+An isolated Windows DEV session with one GPT-6 (Web) High agent completed a file read, native patch, command assertion and final response. All four requests were delivered and all six model selections verified. The first catalog refresh timed out during startup checks. A subsequent read confirmed the required metadata. If Codex reports fallback metadata, refresh the catalog or restart the affected client before starting work.
 
-Pre-release Windows CI exposed a three-turn Zero Risk integration case exceeding the default five-second test deadline, with its late cleanup affecting the next case. That case group now has a bounded 30-second test budget with every assertion retained; product deadlines and execution behavior are unchanged. The original failures and subsequent validation remain recorded separately.
+The higher-difficulty three-agent retest remains pending. One repeated Electron test failed an input shield visibility assertion. Real installation, upgrade, uninstall and cross-platform account checks remain incomplete for this version. Windows packages are unsigned. macOS packages are ad hoc signed without Developer ID signing or notarization.
 
-**Review findings remain unresolved in this version:** applying saved settings may interleave with a newly admitted task; a failed hot application may leave persisted settings and runtime components inconsistent; response-array patch validation permits a remove/replace index equal to the array length. The first two are risks awaiting fault injection; the third was confirmed by source inspection. Apply settings after confirming idle state and pausing external task submissions. If application fails, inspect runtime state and diagnostics before an explicit idle retry; saved settings do not prove every runtime component has applied them. These precautions do not establish that the risks are eliminated.
+## 下载与校验 · Downloads and checksums
 
-Historical attachment timeouts and unsupported response events lack complete original payloads. These fixes address independently reproducible implementation gaps, without claiming the unique cause of every historical failure. Agent tool-query errors, environment limitations and earlier acceptance failures remain recorded. This release does not rerun all MCP/Zero Risk combinations, manual installation/upgrade/uninstall, system-login startup or authenticated acceptance on other operating systems. CI package smoke does not replace those checks.
+| 平台 · Platform | 安装包 · Installer | 更新包 · Update archive |
+| --- | --- | --- |
+| Windows x64 | [EXE](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-win-x64.exe) | — |
+| macOS Apple silicon | [DMG](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-mac-arm64.dmg) | [ZIP](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-mac-arm64.zip) |
+| macOS Intel | [DMG](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-mac-x64.dmg) | [ZIP](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-mac-x64.zip) |
+| Linux x64 | [AppImage](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-linux-x64.AppImage) | — |
+| Linux arm64 | [AppImage](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-linux-arm64.AppImage) | — |
 
-After an error, record the version and time and export a diagnostic bundle from Usage & diagnostics → Logs. Inspect an unknown-send state before explicitly recovering; do not blindly resend.
-
-Release targets are seven packages for Windows x64, macOS arm64/x64 and Linux x64/arm64, plus `checksums.txt`. Windows packages are not certificate-signed; macOS uses ad-hoc signing without Developer ID signing or notarization.
+[SHA-256 校验和 · Checksums](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/checksums.txt) · [完整变更 · Full changelog](https://github.com/cmyk-labs/web2harness/compare/v2.5.6...v2.6.0)

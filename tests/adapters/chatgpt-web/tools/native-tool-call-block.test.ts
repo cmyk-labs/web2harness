@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { createDiagnosticRecord } from "../../../../launcher/shared/diagnostic-event.cjs";
 import {
   CODEX_TOOL_CALLS_FENCE,
   formatNativeToolCallCorrection,
   nativeToolCallContractLines,
+  nativeToolCallReminderLines,
   parseNativeToolCallReply,
   nativeToolCallIssueDiagnostics,
   splitNativeToolCallBlocks,
 } from "../../../../src/adapters/chatgpt-web/tools/native-tool-call-block";
 import { buildResponseJSON } from "../../../../src/responses/json";
+import { parseRequest } from "../../../../src/responses/parser";
 import { chatGptHtmlToMarkdown } from "../../../../src/adapters/chatgpt-web/markdown";
 import { toolIdentityKey, type AdapterEvent, type CodexTool } from "../../../../src/types";
 
@@ -54,6 +57,20 @@ test("safe validation diagnostics distinguish contract failures without private 
   expect(bounded.issues).toHaveLength(16);
   expect(bounded.issues[15]).toEqual({ category: "arguments_schema", callIndex: 15, keywords: [{ code: "required" }] });
   expect(JSON.stringify(bounded)).not.toContain("PRIVATE");
+});
+
+test("standard tool identities and catalog fingerprints survive public diagnostic redaction", () => {
+  const parsed = parseNativeToolCallReply('```codex_tool_calls\n{"calls":[{"name":"exec_command","namespace":"PRIVATE_WRONG","arguments":{"cmd":"PRIVATE_COMMAND"}}]}\n```',
+    [{ ...execCommand, namespace: "functions" }]);
+  const safe = nativeToolCallIssueDiagnostics(parsed.issues);
+  expect(safe.issues[0]?.identity).toMatchObject({ standardTool: "exec_command", standardNamespace: "functions" });
+  expect(safe.issues[0]?.identity?.catalogFingerprint).toMatch(/^[a-f0-9]{64}$/);
+  const record = createDiagnosticRecord("warning", "browser.tool_contract", safe);
+  expect(JSON.stringify(record.detail)).toContain("exec_command");
+  expect(JSON.stringify(record.detail)).toContain(safe.issues[0]!.identity!.catalogFingerprint!);
+  expect(JSON.stringify(record)).not.toContain("PRIVATE");
+  const forged = createDiagnosticRecord("warning", "browser.tool_contract", { standardTool: "PRIVATE_TOOL", standardNamespace: "PRIVATE_NAMESPACE", catalogFingerprint: "PRIVATE_TEXT" });
+  expect(JSON.stringify(forged)).not.toContain("PRIVATE");
 });
 
 const applyPatch: CodexTool = {
@@ -317,6 +334,95 @@ describe("parseNativeToolCallReply", () => {
     expect(parsed.issues[0]!.wireName).toBe("shell");
   });
 
+  test("identity corrections show exact current declarations without accepting joined or ambiguous names", () => {
+    const namespaced = { ...execCommand, namespace: "functions" };
+    const other = { ...execCommand, namespace: "other" };
+    for (const raw of [
+      { name: "functions.exec_command" }, { name: "functions__exec_command" },
+      { name: "exec_command", namespace: "wrong" }, { name: "exec_command" },
+    ]) {
+      const parsed = parseNativeToolCallReply(block(JSON.stringify({ calls: [{ ...raw, arguments: { cmd: "private" } }] })), [namespaced, other]);
+      expect(parsed.calls).toEqual([]);
+      const correction = formatNativeToolCallCorrection(parsed.issues);
+      expect(correction).toContain('"namespace":"functions","name":"exec_command"');
+      expect(correction).toContain('"type":"function_call"');
+      expect(correction).toContain("separate namespace and name");
+      expect(nativeToolCallIssueDiagnostics(parsed.issues).issues[0]).toMatchObject({ identity: {
+        declaredToolCount: 2, namespaceSupplied: Object.hasOwn(raw, "namespace"),
+        exactNameMatches: raw.name === "exec_command" ? 2 : 0,
+        joinedNameMatches: raw.name === "exec_command" ? 0 : 1,
+      } });
+    }
+    const exactJoinedGlobal = { ...execCommand, name: "functions.exec_command" };
+    const parsed = parseNativeToolCallReply(block(JSON.stringify({ calls: [{ name: exactJoinedGlobal.name, arguments: { cmd: "ok" } }] })), [namespaced, exactJoinedGlobal]);
+    expect(parsed.issues).toEqual([]);
+    expect(parsed.calls[0]?.wireName).toBe(toolIdentityKey(undefined, exactJoinedGlobal.name));
+  });
+
+  test("unknown Code Mode exports get gateway guidance, never synthesized top-level identities", () => {
+    const gateway: CodexTool = { ...applyPatch, name: "exec", namespace: "functions" };
+    const invalid = block(JSON.stringify({ calls: [{ name: "multi_agent_v1__spawn_agent", arguments: { message: "private task" } }] }));
+    const parsed = parseNativeToolCallReply(invalid, [gateway]);
+    expect(parsed.calls).toEqual([]);
+    const correction = formatNativeToolCallCorrection(parsed.issues);
+    expect(correction).toContain('"type":"custom_tool_call","namespace":"functions","name":"exec"');
+    expect(correction).toContain("ALL_TOOLS");
+    expect(correction).toContain("does not add top-level declarations");
+    expect(correction).toContain("raw input");
+    expect(nativeToolCallIssueDiagnostics(parsed.issues).issues[0]).toMatchObject({ identity: {
+      declaredToolCount: 1, exactNameMatches: 0, joinedNameMatches: 0, execGatewayAvailable: true, toolSearchAvailable: false,
+    } });
+    const input = 'const result = await tools.multi_agent_v1__spawn_agent({message: "fixture\\nonly"});\ntext(result);';
+    const fixed = parseNativeToolCallReply(block(JSON.stringify({ calls: [{ type: "custom_tool_call", namespace: "functions", name: "exec", input }] })), [gateway]);
+    expect(fixed.issues).toEqual([]);
+    expect(fixed.calls[0]).toMatchObject({ name: "exec", namespace: "functions", freeform: true, arguments: { input } });
+    const noGateway = formatNativeToolCallCorrection(parseNativeToolCallReply(invalid, [execCommand]).issues);
+    expect(noGateway).not.toContain('"name":"exec"');
+  });
+
+  test("discovery updates the current native catalog while Code Mode result text does not", () => {
+    const declaration = { type: "namespace", name: "multi_agent_v1", tools: [{
+      type: "function", name: "spawn_agent", description: "Fixture delegation", parameters: {
+        type: "object", properties: { message: { type: "string" } }, required: ["message"], additionalProperties: false,
+      },
+    }] };
+    const body = { model: "fixture", tools: [{ type: "tool_search", execution: "client" }] };
+    const reply = block(JSON.stringify({ calls: Array.from({ length: 3 }, (_, i) => ({
+      type: "function_call", name: "spawn_agent", namespace: "multi_agent_v1", arguments: { message: `Task ${i}` },
+    })) }));
+    const before = parseRequest({ ...body, input: "Discover fixture tools" });
+    const missing = parseNativeToolCallReply(reply, before.context.tools ?? []);
+    expect(missing.calls).toEqual([]);
+    expect(formatNativeToolCallCorrection(missing.issues)).toContain('"type":"tool_search_call","name":"tool_search"');
+    const after = parseRequest({ ...body, input: [
+      { role: "user", content: "Discover fixture tools" },
+      { type: "tool_search_call", call_id: "search_fixture", arguments: { query: "fixture" } },
+      { type: "tool_search_output", call_id: "search_fixture", status: "completed", tools: [declaration] },
+    ] });
+    const valid = parseNativeToolCallReply(reply, after.context.tools ?? []);
+    expect(valid.issues).toEqual([]);
+    expect(valid.calls.map(call => call.arguments)).toEqual([{ message: "Task 0" }, { message: "Task 1" }, { message: "Task 2" }]);
+    expect(valid.calls.every(call => call.wireName === toolIdentityKey("multi_agent_v1", "spawn_agent"))).toBe(true);
+    const invalidSchema = parseNativeToolCallReply(reply.replace('"Task 0"', "7"), after.context.tools ?? []);
+    expect(invalidSchema.issues[0]?.category).toBe("arguments_schema");
+    const failedSearch = parseRequest({ ...body, input: [{
+      type: "tool_search_output", call_id: "search_fixture", status: "failed", tools: [declaration],
+    }] });
+    expect(parseNativeToolCallReply(reply, failedSearch.context.tools ?? []).calls).toEqual([]);
+    // A fresh current registry without the declaration cannot inherit a prior parser's index.
+    expect(parseNativeToolCallReply(reply, before.context.tools ?? []).calls).toEqual([]);
+    const nested = parseRequest({ model: "fixture", tools: [{ type: "namespace", name: "functions", tools: [{
+      type: "custom", name: "exec", description: "Use ALL_TOOLS to discover nested exports.",
+    }] }], input: [
+      { type: "custom_tool_call", namespace: "functions", name: "exec", call_id: "catalog_fixture", input: "text(ALL_TOOLS);" },
+      { type: "custom_tool_call_output", call_id: "catalog_fixture", output: JSON.stringify({ tools: [declaration] }) },
+    ] });
+    expect(nested.context.tools).toHaveLength(1);
+    const rejected = parseNativeToolCallReply(reply, nested.context.tools ?? []);
+    expect(rejected.calls).toEqual([]);
+    expect(formatNativeToolCallCorrection(rejected.issues)).toContain("does not add top-level declarations");
+  });
+
   test("missing and non-object arguments are reported", () => {
     const parsed = parseNativeToolCallReply(
       block('{"calls":[{"name":"exec_command"},{"name":"exec_command","arguments":"ls"}]}'),
@@ -427,6 +533,39 @@ describe("formatNativeToolCallCorrection", () => {
   });
 });
 
+describe("page-tool and reply-length contract", () => {
+  test("names page tools as outside Codex, ends a block-less round, and imposes no reply size", () => {
+    const contract = nativeToolCallContractLines().join("\n");
+    expect(contract).toContain("cannot reach the Codex workspace");
+    expect(contract).toContain("functions.*");
+    expect(contract).toContain("every reply must contain the next codex_tool_calls block");
+    expect(contract).toContain("never enough on its own");
+    expect(contract).not.toMatch(/maximum size|keep the final answer|well within/i);
+  });
+
+  test("keeps public web research available and separate from Codex execution", () => {
+    const contract = nativeToolCallContractLines().join("\n");
+    expect(contract).toContain("web search and page reading may gather them");
+    expect(contract).toContain("never a Codex execution");
+  });
+
+  test("states what page tools cannot reach without forbidding them", () => {
+    for (const text of [nativeToolCallContractLines().join("\n"), nativeToolCallReminderLines().join("\n")]) {
+      expect(text).toContain("Only a fenced codex_tool_calls JSON block reaches Codex");
+      expect(text).toContain("do not mean Codex tools are unavailable");
+      expect(text).not.toMatch(/never address|do not attempt|do not run it|must not use/i);
+    }
+  });
+
+  test("the short reminder keeps the block, final answer and wait rules", () => {
+    const reminder = nativeToolCallReminderLines().join("\n");
+    expect(reminder).toContain("block format of this conversation's bridge protocol");
+    expect(reminder).toContain("every reply must contain the next codex_tool_calls block");
+    expect(reminder).toContain("longest timeout");
+    expect(reminder.length).toBeLessThan(800);
+  });
+});
+
 describe("nativeToolCallContractLines", () => {
   test("documents the fence, exact names, JSON-only rule, and freeform input", () => {
     const lines = nativeToolCallContractLines();
@@ -435,7 +574,6 @@ describe("nativeToolCallContractLines", () => {
     expect(joined).toContain("exact declared namespace, name and kind");
     expect(joined).toContain('"input":"<raw source>"');
     expect(joined).toContain("JSON escaping is transport encoding only");
-    expect(joined).toContain("Each ChatGPT reply has a maximum size");
   });
 });
 

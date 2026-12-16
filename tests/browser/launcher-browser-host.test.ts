@@ -1,4 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { chromium } from "playwright-core";
+import { adapterErrorEvent } from "../../src/lib/errors";
 import { createServer } from "node:http";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +11,7 @@ import {
   LauncherManualTurnTimedOutError,
   LauncherRetainedConversationUnavailableError,
   LauncherBrowserTurnCancelledError,
+  connectLauncherBrowserHost,
   endLauncherManualTurn,
   inspectLauncherBrowserHost,
   inspectLauncherBrowserHostLiveness,
@@ -452,6 +455,63 @@ test("launcher profile checks reject cross-profile browser ownership", async () 
   });
   await expect(inspectLauncherBrowserHost(path, { expectedProfile: "production", timeoutMs: 5 }))
     .rejects.toThrow("belongs to development");
+});
+
+test("launcher distinguishes metadata and attach failure without disclosing the debug endpoint or retrying", async () => {
+  let ready = false;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    return Response.json(ready ? { webSocketDebuggerUrl: "ws://127.0.0.1:39002/devtools/browser/test" } : {});
+  } });
+  const connect = spyOn(chromium, "connectOverCDP").mockRejectedValue(new Error("ws://127.0.0.1:39002/private"));
+  try {
+    const file = descriptorFile("http://127.0.0.1:39111", "development", `http://127.0.0.1:${server.port}`);
+    for (const code of ["launcher_cdp_endpoint_unavailable", "launcher_cdp_attach_failed"]) {
+      const event = await connectLauncherBrowserHost(file).then(() => { throw new Error("unexpected success"); }, adapterErrorEvent);
+      expect(event).toMatchObject({ status: 502, errorType: "server_error", code, retryable: false });
+      expect(event.message).not.toContain("127.0.0.1");
+      ready = true;
+    }
+    expect(connect).toHaveBeenCalledTimes(1);
+  } finally { connect.mockRestore(); server.stop(true); }
+});
+
+test("cancellation during CDP target selection closes the owned connection exactly once", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    return Response.json({ webSocketDebuggerUrl: "ws://127.0.0.1:39002/devtools/browser/test" });
+  } });
+  let closed = 0, detached = 0;
+  const controller = new AbortController();
+  const context = { pages: () => [{}], newCDPSession: async () => ({
+    send: async () => { controller.abort(); return new Promise(() => {}); },
+    detach: async () => { detached++; },
+  }) };
+  const browser = { contexts: () => [context], close: async () => { closed++; } } as unknown as Browser;
+  const connect = spyOn(chromium, "connectOverCDP").mockResolvedValue(browser);
+  try {
+    const file = descriptorFile("http://127.0.0.1:39111", "development", `http://127.0.0.1:${server.port}`);
+    await expect(connectLauncherBrowserHost(file, 1000, undefined, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect([closed, detached]).toEqual([1, 1]);
+  } finally { connect.mockRestore(); server.stop(true); }
+});
+
+test("a late peer CDP session is detached once and cannot extend target selection indefinitely", async () => {
+  const descriptor = readLauncherBrowserHostDescriptor(descriptorFile());
+  let detach = 0, release!: () => void;
+  const peer = { pages: () => [{}], newCDPSession: () => new Promise(resolve => {
+    release = () => resolve({ detach: async () => { detach++; } });
+  }) };
+  const page = {} as Page, context = nativeTargetContext([page], () => "native-owned-target");
+  const browser = { contexts: () => [context, peer] } as unknown as Browser;
+  const controller = new AbortController();
+  const safeguard = setTimeout(() => controller.abort(), 1000);
+  try {
+    expect(await selectLauncherPage(browser, descriptor, 30, descriptor.surfaceId, controller.signal)).toEqual({ context, page });
+  } finally {
+    clearTimeout(safeguard);
+    release();
+  }
+  await Bun.sleep(0);
+  expect(detach).toBe(1);
 });
 
 function nativeTargetContext(pages: Page[], targetId: (page: Page) => string): BrowserContext {

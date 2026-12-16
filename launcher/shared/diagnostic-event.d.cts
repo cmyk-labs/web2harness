@@ -4,8 +4,11 @@ export interface DiagnosticRecord {
   component: string; event: string; detail: Record<string, unknown>;
 }
 export const PREFIX: string;
+export const MAX_DIAGNOSTIC_LINE_CHARS: number;
+export type DiagnosticValue = null | boolean | number | string | DiagnosticValue[] | { [key: string]: DiagnosticValue };
 export function cleanText(value: unknown): string;
-export function safeDetail(value: unknown): Record<string, unknown>;
+export function safeDetail(value: Record<string, unknown>): Record<string, unknown>;
+export function safeDetail(value: unknown): DiagnosticValue;
 export function sourceFor(record: { event: string; component?: string }): string;
 export function createDiagnosticRecord(level: DiagnosticRecord["level"], event: string, detail?: Record<string, unknown>): DiagnosticRecord;
 export function parseDiagnosticLine(line: string): DiagnosticRecord | null;

@@ -41,6 +41,11 @@ export function stagedContextAcknowledgement(part: number, parts: number): strin
   return `ACK ${part}/${parts}`;
 }
 
+/** Whether a leading message got the reply it asked for; a mismatch is only recorded. */
+export function stageReplyExpected(stage: string, reply: string): boolean {
+  return new RegExp(`Reply with exactly: ${reply.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m").test(stage);
+}
+
 function stageText(json: string, part: number, parts: number): string {
   return [
     `<codex_context_part index="${part}" total="${parts}">`,

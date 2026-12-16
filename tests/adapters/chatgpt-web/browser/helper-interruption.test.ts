@@ -59,7 +59,7 @@ test.each(["shutdown", "eof", "abort", "output"])("real helper IPC records %s be
       origin: "helper_output_failure", channel: "protocol", outputFailed: true,
     });
     expect(JSON.stringify(rows)).not.toContain("PRIVATE");
-    expect(child.exitCode).toBe(0);
+    expect(child.exitCode).toBe(action === "output" ? 1 : 0);
   } finally {
     if (child.exitCode === null && child.signalCode === null) { child.kill(); await exited; }
     expect(dirname(root)).toBe(realpathSync(tmpdir())); expect(basename(root).startsWith("w2h-helper-causality-")).toBe(true);

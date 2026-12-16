@@ -2752,7 +2752,9 @@ class BrowserHost {
       // Parallel automatic turns keep the selected running tab stable; explicit UI selection
       // remains available through selectTab.
       if (this.selectedTurnTab()?.status !== "running") this.selectedTabId = existing.id;
-      if (reveal) this.show();
+      // Publishing a parallel task must not refocus the shield over an
+      // already visible picker. syncViewVisibility still enforces input protection.
+      if (reveal && (!this.visible || this.selectedTabId === existing.id)) this.show();
       else this.syncViewVisibility();
       this.publishState?.(this.snapshot());
       this.writeDescriptor();
@@ -2774,7 +2776,7 @@ class BrowserHost {
     if (savedChat) tab.savedChat = savedChat;
     tab.chatCreatedAt = Date.now();
     if (this.selectedTurnTab()?.status !== "running") this.selectedTabId = tab.id;
-    if (reveal) this.show();
+    if (reveal && (!this.visible || this.selectedTabId === tab.id)) this.show();
     else this.syncViewVisibility();
     this.publishState?.(this.snapshot());
     this.logger.info("browser.tab_created", { tabId: tab.id, traceId, tabCount: this.turnTabs.size });

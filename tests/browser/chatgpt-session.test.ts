@@ -110,10 +110,12 @@ test("composer and effort selectors exclude unrelated editable fields and menu b
   <form data-chatgpt-composer>
     <div contenteditable="true" data-composer-markdown role="textbox" id="power-editor"></div>
     <button data-codex-intelligence-trigger="true" data-composer-navigation-target="reasoning" aria-haspopup="menu" id="power-effort"></button>
+    <button aria-label="选择 ChatGPT 模型" data-state="closed" data-composer-navigation-target="reasoning" aria-haspopup="menu" id="reasoning-effort"></button>
+    <button data-composer-navigation-target="add-context" aria-haspopup="menu" id="add-context"></button>
   </form></body>`);
   const matches = (selector: string) => Array.from(document.querySelectorAll(selector)).map(element => element.id);
   expect(matches(CHATGPT_COMPOSER_SELECTOR)).toEqual(["composer-testid", "prompt-textarea", "composer-lexical", "power-editor"]);
-  expect(matches(CHATGPT_EFFORT_CONTROL_SELECTOR)).toEqual(["effort", "model", "power-effort"]);
+  expect(matches(CHATGPT_EFFORT_CONTROL_SELECTOR)).toEqual(["effort", "model", "power-effort", "reasoning-effort"]);
 });
 
 test("effort activation binds the owned menu after the control opens", async () => {

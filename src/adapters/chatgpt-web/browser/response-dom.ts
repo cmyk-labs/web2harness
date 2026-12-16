@@ -36,6 +36,9 @@ export const CHATGPT_DOM_REVISION_ATTRIBUTES = [
   "data-user-message-bubble",
   "data-markdown-text-style",
   "data-markdown-text-tone",
+  "data-markdown-copy",
+  "data-chatgpt-copy-reference",
+  "data-code-block-preview-pane",
   "disabled",
   "hidden",
   "href",
@@ -62,10 +65,35 @@ export interface ChatGptVisibleTraceEvent {
   continuation?: boolean;
 }
 
+export type ChatGptResponseComponentType = "svg" | "canvas" | "iframe" | "audio" | "video"
+  | "chart" | "code_preview" | "unlinked_role_link" | "unlinked_resource";
+
+/** Safe structural evidence only; never copy DOM text, IDs, URLs or arbitrary attributes.
+ * Counts are selector matches, so one element can match more than one component type.
+ * Details are bounded and prefer blocking matches over decorations; aggregate counts
+ * include matches omitted from the detail list. Root ordinals are local and zero-based.
+ */
+export interface ChatGptResponseComponentAudit {
+  version: 1;
+  answerRootCount: number;
+  matchCount: number;
+  blockingCount: number;
+  excludedCount: number;
+  componentCounts: Record<ChatGptResponseComponentType, number>;
+  components: Array<{
+    type: ChatGptResponseComponentType;
+    answerRootOrdinal: number;
+    excluded: boolean;
+    exclusion: { ariaHidden: boolean; hidden: boolean; copyExcluded: boolean; button: boolean };
+  }>;
+  omittedComponents: number;
+}
+
 export interface ChatGptResponseDomSnapshot {
   responsePresent: boolean;
   contentState: "complete" | "partial" | "unsupported" | "absent";
   contentReason?: string;
+  componentAudit?: ChatGptResponseComponentAudit;
   messageId?: string;
   visibleText: string;
   fullHtml: string;
@@ -354,13 +382,58 @@ export async function readChatGptResponseDom(
     // These components can expose only a viewport or a preview. Their visible text and
     // the last paragraph are not evidence that the underlying answer is complete.
     const virtualized = renderedRoots.some(candidate => candidate.querySelector(".cm-editor, .cm-content, .cm-gap"));
-    const semanticElements = renderedRoots.flatMap(candidate => [...candidate.querySelectorAll(
-      'svg, canvas, iframe, audio, video, .chart-widget-container, [data-code-block-preview-pane], [role="link"]:not([href])',
-    )]).filter(element => !element.closest('[aria-hidden="true"], [hidden], [data-markdown-copy="exclude"], button'));
-    const unlinkedResource = renderedRoots.some(candidate => [...candidate.querySelectorAll(
-      '[data-chatgpt-copy-reference][data-markdown-copy="contents"]',
-    )].some(card => card.querySelector('[class~="group/resource-row"]') && !card.querySelector("a[href]")));
-    const unsupported = semanticElements.length > 0 || unlinkedResource;
+    const componentSelectors = [
+      ["svg", "svg"], ["canvas", "canvas"], ["iframe", "iframe"], ["audio", "audio"], ["video", "video"],
+      ["chart", ".chart-widget-container"], ["code_preview", "[data-code-block-preview-pane]"],
+      ["unlinked_role_link", '[role="link"]:not([href])'],
+    ] as const;
+    const componentAudit: ChatGptResponseComponentAudit = {
+      version: 1, answerRootCount: renderedRoots.length, matchCount: 0, blockingCount: 0, excludedCount: 0,
+      componentCounts: { svg: 0, canvas: 0, iframe: 0, audio: 0, video: 0, chart: 0,
+        code_preview: 0, unlinked_role_link: 0, unlinked_resource: 0 },
+      components: [], omittedComponents: 0,
+    };
+    const recordComponent = (element: Element, type: ChatGptResponseComponentType, answerRootOrdinal: number,
+      applyExclusions: boolean): void => {
+      const exclusion = {
+        ariaHidden: element.closest('[aria-hidden="true"]') !== null,
+        hidden: element.closest("[hidden]") !== null,
+        copyExcluded: element.closest('[data-markdown-copy="exclude"]') !== null,
+        button: element.closest("button") !== null,
+      };
+      const excluded = applyExclusions && Object.values(exclusion).some(Boolean);
+      componentAudit.matchCount++;
+      componentAudit.componentCounts[type]++;
+      if (excluded) componentAudit.excludedCount++;
+      else componentAudit.blockingCount++;
+      const detail = { type, answerRootOrdinal, excluded, exclusion };
+      if (componentAudit.components.length < 32) componentAudit.components.push(detail);
+      else {
+        // A long toolbar must not crowd the actual rejection out of the bounded sample.
+        const decoration = excluded ? -1 : componentAudit.components.findIndex(item => item.excluded);
+        if (decoration >= 0) {
+          componentAudit.components.splice(decoration, 1);
+          componentAudit.components.push(detail);
+        }
+        componentAudit.omittedComponents++;
+      }
+    };
+    const semanticSelector = componentSelectors.map(([, selector]) => selector).join(", ");
+    renderedRoots.forEach((candidate, answerRootOrdinal) => {
+      for (const element of candidate.querySelectorAll(semanticSelector)) {
+        for (const [type, selector] of componentSelectors) {
+          if (element.matches(selector)) recordComponent(element, type, answerRootOrdinal, true);
+        }
+      }
+      for (const card of candidate.querySelectorAll('[data-chatgpt-copy-reference][data-markdown-copy="contents"]')) {
+        if (card.querySelector('[class~="group/resource-row"]') && !card.querySelector("a[href]")) {
+          // Preserve the existing resource-card guard: decoration exclusions apply only to
+          // semanticElements above, not to cards whose underlying resource has no link.
+          recordComponent(card, "unlinked_resource", answerRootOrdinal, false);
+        }
+      }
+    });
+    const unsupported = componentAudit.blockingCount > 0;
     const pendingLinks = renderedRoots.some(candidate => [...candidate.querySelectorAll("a")]
       .some(link => !!link.textContent?.trim() && !link.getAttribute("href")?.trim()));
     const contentState = virtualized || pendingLinks ? "partial" as const
@@ -805,6 +878,7 @@ export async function readChatGptResponseDom(
         responsePresent: true,
         contentState,
         contentReason,
+        componentAudit,
         messageId: renderedRoots.at(-1)?.closest("[data-message-id]")?.getAttribute("data-message-id") ?? undefined,
         visibleText: renderedRoots.map(candidate => candidate.innerText.trim()).filter(Boolean).join("\n\n"),
         fullHtml: renderedRoots.map(candidate => candidate.innerHTML).join(""),

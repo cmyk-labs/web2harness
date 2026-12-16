@@ -1,11 +1,11 @@
 /** Private browser diagnostics: redact captured state and bound trace retention. */
 
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readdirSync, rmSync, statSync, lstatSync, realpathSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, rmSync, lstatSync, realpathSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Locator, Page } from "playwright-core";
 import { atomicWriteFile } from "../../../config";
-import { diagnosticError } from "../../../diagnostics";
+import { diagnosticContext, diagnosticError, diagnosticEvent } from "../../../diagnostics";
 import {
   CHATGPT_ASSISTANT_TURN_SELECTOR,
   CHATGPT_COMPLETION_ACTION_SELECTOR,
@@ -53,39 +53,203 @@ export function sanitizeChatGptBrowserDiagnosticState(value: unknown): unknown {
 }
 
 const CHATGPT_BROWSER_DIAGNOSTIC_TRACE_LIMIT = 10;
-const RESPONSE_EVIDENCE_SLOTS = 64;
 const RESPONSE_EVIDENCE_MAX_BYTES = 4 * 1024 * 1024;
+// Same retention horizon/budget as launcher logs, for this separate diagnostic pool.
+// Legacy archives are deliberately outside this managed namespace: no implicit migration.
+const RETAINED_DIRECTORY = "retained-v1";
+const STATE_FILE = ".capture-state.json";
+const RETENTION_MS = 7 * 86400000;
+const RETAINED_BYTES = 100 * 1024 * 1024;
+const METADATA_SLOTS = 64;
+const DELIVERY_METADATA_SLOTS = 8;
+const METADATA_BYTES = 8 * 1024;
+const PAYLOAD_BUDGET = RETAINED_BYTES - (METADATA_SLOTS + DELIVERY_METADATA_SLOTS) * METADATA_BYTES;
+type CaptureState = { version: 1; status: "active" | "completed" | "failed"; pid: number };
+type EvidenceFile = "response-source.private.json" | "response-dom.private.json" | "browser-failure.private.json" | "response-delivery.private.json";
 
 export class ChatGptResponseEvidenceStorageError extends Error {
-  constructor(readonly code: "response_evidence_too_large" | "response_evidence_archive_full") {
-    super(code === "response_evidence_too_large" ? "Response evidence exceeds archive budget" : "Response evidence archive is full");
+  constructor(readonly code: "response_evidence_too_large" | "response_evidence_archive_full" | "response_evidence_archive_busy") {
+    super(code === "response_evidence_too_large" ? "Response evidence exceeds archive budget"
+      : code === "response_evidence_archive_busy" ? "Response evidence archive is busy" : "Response evidence archive is full");
   }
 }
 
-/** Failure evidence has its own bounded archive, never the rotating screenshot pool. Exclusive
- * directory reservations work across helper processes. At capacity, stop capturing rather than
- * deleting a failure while a task is still being investigated. Existing evidence is never replaced.
+/** Adapted retention semantics from codex-chatgpt-web (MIT; notice in LICENSES):
+ * https://github.com/miuuyy/codex-chatgpt-web/commit/6f43747eb5585ca623c0617e729826dfd680c5b7
+ * Local differences: preserve legacy evidence, count active bytes, serialize writers, reserve
+ * bounded minimal metadata, and use our existing seven-day log retention horizon.
  */
-export function persistChatGptResponseEvidence(root: string, artifact: unknown,
-  file: "response-source.private.json" | "response-dom.private.json" | "browser-failure.private.json" | "response-delivery.private.json" = "response-source.private.json"): string {
-  const serialized = JSON.stringify(artifact);
-  if (Buffer.byteLength(serialized) > RESPONSE_EVIDENCE_MAX_BYTES) throw new ChatGptResponseEvidenceStorageError("response_evidence_too_large");
+function ownerIsAlive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
+function privateFile(path: string) {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)) throw Error("Unsafe diagnostic file");
+  return stat;
+}
+
+function managedRoot(root: string): string {
   privateDirectory(root);
-  const canonicalRoot = realpathSync(root);
-  for (let slot = 0; slot < RESPONSE_EVIDENCE_SLOTS; slot++) {
-    // Opt-in successful deliveries never consume or replace the failure archive.
-    const name = `${file === "response-delivery.private.json" ? "response-delivery" : "response-source"}-${String(slot).padStart(2, "0")}`;
-    const directory = join(canonicalRoot, name);
-    try { mkdirSync(directory, { mode: 0o700 }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") continue; throw error; }
-    // This newly created reservation is task-owned; do not follow an externally replaced link.
-    if (lstatSync(directory).isSymbolicLink() || dirname(realpathSync(directory)) !== canonicalRoot) {
-      throw new Error("Response evidence ownership changed");
+  const directory = join(realpathSync(root), RETAINED_DIRECTORY);
+  privateDirectory(directory);
+  return directory;
+}
+
+// Never wait for another helper on the request path. Contention uses the metadata reserve.
+function withRetentionLock<T>(root: string, action: () => T): T {
+  const lock = join(root, ".retention-lock");
+  const previous = privateFile(lock);
+  if (previous) {
+    const pid = Number(readFileSync(lock, "utf8"));
+    if (!Number.isSafeInteger(pid) || pid <= 0 || ownerIsAlive(pid)) {
+      throw new ChatGptResponseEvidenceStorageError("response_evidence_archive_busy");
     }
-    atomicWriteFile(join(directory, file), serialized);
-    return `${name}/${file}`;
+    // Serialize dead-owner recovery too: two cleaners must not unlink a new owner's lock.
+    const recovery = join(root, ".retention-recovery");
+    try { writeFileSync(recovery, String(process.pid), { flag: "wx", mode: 0o600 }); }
+    catch { throw new ChatGptResponseEvidenceStorageError("response_evidence_archive_busy"); }
+    try {
+      if (privateFile(lock)) {
+        const current = Number(readFileSync(lock, "utf8"));
+        if (!Number.isSafeInteger(current) || current <= 0 || ownerIsAlive(current)) {
+          throw new ChatGptResponseEvidenceStorageError("response_evidence_archive_busy");
+        }
+        unlinkSync(lock);
+      }
+    } finally { unlinkSync(recovery); }
   }
-  throw new ChatGptResponseEvidenceStorageError("response_evidence_archive_full");
+  try { writeFileSync(lock, String(process.pid), { flag: "wx", mode: 0o600 }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new ChatGptResponseEvidenceStorageError("response_evidence_archive_busy");
+    throw error;
+  }
+  try { return action(); }
+  finally { unlinkSync(lock); }
+}
+
+function writeState(directory: string, status: CaptureState["status"]): void {
+  // Fixed length: publishing the terminal status does not grow an already budgeted capture.
+  atomicWriteFile(join(directory, STATE_FILE), JSON.stringify({ version: 1, status, pid: process.pid } satisfies CaptureState).padEnd(256));
+}
+
+function managedCaptures(root: string) {
+  // Public structural checkpoints keep their existing one-level export layout. Only traces
+  // carrying our new ownership marker join this pool; historical unmarked traces stay intact.
+  return [root, dirname(root)].flatMap(parent => readdirSync(parent, { withFileTypes: true }).flatMap(entry => {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) return [];
+    if (parent !== root && !/^[A-Za-z0-9_-]{6,128}-[a-f0-9]{8}$/.test(entry.name)) return [];
+    const directory = join(parent, entry.name);
+    const statePath = join(directory, STATE_FILE);
+    if (!privateFile(statePath)) return []; // Unmarked/user-owned material is never adopted.
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as CaptureState;
+    if (state.version !== 1 || !["active", "completed", "failed"].includes(state.status)
+      || !Number.isSafeInteger(state.pid) || state.pid <= 0) throw Error("Invalid diagnostic ownership");
+    let bytes = 0;
+    for (const name of readdirSync(directory)) {
+      const stat = privateFile(join(directory, name));
+      if (stat) bytes += stat.size; // Reject links/nested directories, never traverse them.
+    }
+    return [{ parent, directory, bytes, at: lstatSync(directory).mtimeMs,
+      active: state.status === "active" && ownerIsAlive(state.pid), failed: state.status !== "completed" }];
+  }));
+}
+
+function removeCapture(root: string, directory: string): void {
+  if (lstatSync(directory).isSymbolicLink() || dirname(realpathSync(directory)) !== realpathSync(root)
+    || dirname(resolve(directory)) !== resolve(root)) throw Error("Diagnostic ownership changed");
+  rmSync(directory, { recursive: true, force: true });
+}
+
+function pruneManagedCaptures(root: string, incomingBytes = 0, failure = true): boolean {
+  const captures = managedCaptures(root);
+  let retained = captures.filter(entry => entry.active).reduce((sum, entry) => sum + entry.bytes, 0);
+  const canAdmit = retained + incomingBytes <= PAYLOAD_BUDGET;
+  let successes = 0;
+  const candidates = captures.filter(entry => !entry.active)
+    .sort((a, b) => Number(b.failed) - Number(a.failed) || b.at - a.at || a.directory.localeCompare(b.directory));
+  for (const entry of candidates) {
+    // New successes cannot consume capacity reserved by retained failures.
+    const reserve = canAdmit && (failure || !entry.failed) ? incomingBytes : 0;
+    const expired = entry.at < Date.now() - RETENTION_MS;
+    if (expired || (!entry.failed && ++successes > CHATGPT_BROWSER_DIAGNOSTIC_TRACE_LIMIT)
+      || retained + entry.bytes + reserve > PAYLOAD_BUDGET) removeCapture(entry.parent, entry.directory);
+    else retained += entry.bytes;
+  }
+  for (const [prefix, limit] of [["failure", METADATA_SLOTS], ["delivery", DELIVERY_METADATA_SLOTS]] as const) {
+    for (let slot = 0; slot < limit; slot++) {
+      const file = join(root, `${prefix}-${String(slot).padStart(2, "0")}.metadata.json`);
+      const stat = privateFile(file);
+      if (stat && stat.mtimeMs < Date.now() - RETENTION_MS) unlinkSync(file);
+    }
+  }
+  return retained + incomingBytes <= PAYLOAD_BUDGET;
+}
+
+/** Only identifiers, finite counters and booleans; never error messages, bodies, URLs or arguments. */
+function minimalMetadata(artifact: unknown, reason: string, file: EvidenceFile) {
+  const source = artifact && typeof artifact === "object" ? artifact as Record<string, unknown> : {};
+  const context = diagnosticContext.getStore() ?? {};
+  const identity: Record<string, string> = {};
+  for (const key of ["traceId", "threadId", "parentThreadId", "turnId", "requestId", "groupId", "attemptId", "checkpoint", "phase", "code", "causeCode", "finishReason"]) {
+    const value = source[key] ?? context[key];
+    if (typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value)) identity[key] = value;
+  }
+  const counters: Record<string, number | boolean> = {};
+  const summary = source.summary && typeof source.summary === "object" ? source.summary as Record<string, unknown> : {};
+  for (const key of ["events", "retained", "retainedBytes", "projected", "withheld", "dropped", "framingIncomplete", "ended", "replayable", "publicTextChars", "continuationCount"]) {
+    const value = summary[key] ?? source[key];
+    if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) counters[key] = value;
+  }
+  return { version: 1, capturedAt: new Date().toISOString(), captureId: randomUUID(),
+    storage: "metadata-only", reason, artifact: file, ...identity, summary: counters };
+}
+
+function persistMinimalMetadata(root: string, artifact: unknown, reason: string, file: EvidenceFile): string {
+  const metadata = minimalMetadata(artifact, reason, file);
+  const delivery = file === "response-delivery.private.json";
+  const slots = Array.from({ length: delivery ? DELIVERY_METADATA_SLOTS : METADATA_SLOTS }, (_, slot) => {
+    const name = `${delivery ? "delivery" : "failure"}-${String(slot).padStart(2, "0")}.metadata.json`;
+    try { return [{ name, at: privateFile(join(root, name))?.mtimeMs ?? 0 }]; }
+    catch { return []; } // A redirected slot is protected, not replaced.
+  }).flat().sort((a, b) => a.at - b.at || a.name.localeCompare(b.name));
+  if (!slots.length) throw Error("No safe diagnostic metadata slot");
+  const reference = `${RETAINED_DIRECTORY}/${slots[0]!.name}`;
+  // Fixed slots and bounded records also bound concurrent fallbacks when the main lock is busy.
+  const serialized = JSON.stringify(metadata);
+  if (Buffer.byteLength(serialized) > METADATA_BYTES) throw Error("Diagnostic metadata exceeds reserved budget");
+  atomicWriteFile(join(root, slots[0]!.name), serialized);
+  diagnosticEvent("warning", "browser.response_evidence_metadata_only", { ...metadata, evidence: reference });
+  return reference;
+}
+
+/** Diagnostic capacity is not a task failure. A saturated archive retains a small safe receipt. */
+export function persistChatGptResponseEvidence(root: string, artifact: unknown,
+  file: EvidenceFile = "response-source.private.json"): string {
+  const directoryRoot = managedRoot(root);
+  try {
+    const serialized = JSON.stringify(artifact);
+    if (Buffer.byteLength(serialized) > RESPONSE_EVIDENCE_MAX_BYTES) throw new ChatGptResponseEvidenceStorageError("response_evidence_too_large");
+    return withRetentionLock(directoryRoot, () => {
+      const failure = file !== "response-delivery.private.json";
+      if (!pruneManagedCaptures(directoryRoot, Buffer.byteLength(serialized) + 256, failure)) {
+        throw new ChatGptResponseEvidenceStorageError("response_evidence_archive_full");
+      }
+      const name = `${failure ? "response-source" : "response-delivery"}-${randomUUID()}`;
+      const directory = join(directoryRoot, name);
+      mkdirSync(directory, { mode: 0o700 });
+      writeState(directory, "active");
+      try { atomicWriteFile(join(directory, file), serialized); }
+      finally { writeState(directory, failure ? "failed" : "completed"); }
+      return `${RETAINED_DIRECTORY}/${name}/${file}`;
+    });
+  } catch (error) {
+    const reason = error instanceof ChatGptResponseEvidenceStorageError ? error.code : "response_evidence_write_failed";
+    // Even if storage itself fails, the supervising log gets a safe, correlated receipt.
+    diagnosticEvent("warning", "browser.response_evidence_degraded", minimalMetadata(artifact, reason, file));
+    return persistMinimalMetadata(directoryRoot, artifact, reason, file);
+  }
 }
 
 export function browserDiagnosticCheckpoint(value: string): string {
@@ -94,33 +258,23 @@ export function browserDiagnosticCheckpoint(value: string): string {
 }
 
 function privateDirectory(path: string): void {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error("Unsafe diagnostic directory");
   mkdirSync(path, { recursive: true, mode: 0o700 });
   try { chmodSync(path, 0o700); } catch { /* Windows ACLs are managed by the installer. */ }
 }
 
 export function pruneBrowserDiagnostics(root: string): void {
-  const canonicalRoot = realpathSync(root);
-  const traces = readdirSync(root, { withFileTypes: true })
-    .filter(entry => entry.isDirectory() && !entry.isSymbolicLink()
-      && !entry.name.startsWith("response-source-")
-      && !entry.name.startsWith("response-delivery-")
-      && /^[A-Za-z0-9_-]{6,128}-[a-f0-9]{8}$/.test(entry.name))
-    .map(entry => {
-      const path = join(root, entry.name);
-      return { path, modifiedAt: statSync(path).mtimeMs };
-    })
-    .sort((left, right) => right.modifiedAt - left.modifiedAt);
-  for (const trace of traces.slice(CHATGPT_BROWSER_DIAGNOSTIC_TRACE_LIMIT)) {
-    if (lstatSync(trace.path).isSymbolicLink() || dirname(realpathSync(trace.path)) !== canonicalRoot
-      || dirname(resolve(trace.path)) !== resolve(root)) continue;
-    rmSync(trace.path, { recursive: true, force: true });
-  }
+  try {
+    const directory = managedRoot(root);
+    withRetentionLock(directory, () => pruneManagedCaptures(directory));
+  } catch { /* Retention is best-effort and never changes task execution. */ }
 }
 
 export class ChatGptBrowserDiagnostics {
   private readonly directory: string;
   private sequence = 0;
-  private initialized = false;
+  private captures = 0;
+  private failed = false;
 
   constructor(
     private readonly traceId: string,
@@ -134,13 +288,18 @@ export class ChatGptBrowserDiagnostics {
   }
 
   async capture(page: Page, checkpoint: string, error?: unknown): Promise<void> {
+    let started = false;
+    const failed = error !== undefined && diagnosticError(error).category !== "cancelled";
     try {
-      if (!this.initialized) {
-        privateDirectory(this.root);
+      const directoryRoot = managedRoot(this.root);
+      withRetentionLock(directoryRoot, () => {
+        if (!pruneManagedCaptures(directoryRoot, 256, failed)) throw new ChatGptResponseEvidenceStorageError("response_evidence_archive_full");
         privateDirectory(this.directory);
-        pruneBrowserDiagnostics(this.root);
-        this.initialized = true;
-      }
+        writeState(this.directory, "active");
+        this.captures++;
+        this.failed ||= failed;
+        started = true;
+      });
       const sequence = String(++this.sequence).padStart(2, "0");
       const stem = `${sequence}-${browserDiagnosticCheckpoint(checkpoint)}`;
       const includeScreenshot = process.env.WEB2HARNESS_BROWSER_DIAGNOSTICS === "1";
@@ -343,9 +502,6 @@ export class ChatGptBrowserDiagnostics {
         })),
       ]);
       const capturedAt = new Date().toISOString();
-      if (screenshotResult.status === "fulfilled" && screenshotResult.value) {
-        atomicWriteFile(join(this.directory, `${stem}.png`), screenshotResult.value);
-      }
       const captureErrors = Object.fromEntries([
         ...(screenshotResult.status === "rejected" ? [[
           "screenshot",
@@ -367,14 +523,30 @@ export class ChatGptBrowserDiagnostics {
         checkpoint,
         ...(error !== undefined ? {
           error: redactChatGptUiDiagnostic(error instanceof Error ? error.message : String(error)),
+          code: diagnosticError(error).code,
+          causeCode: diagnosticError(error).cause?.code,
         } : {}),
         ...(stateResult.status === "fulfilled"
           ? { state: sanitizeChatGptBrowserDiagnosticState(stateResult.value) }
           : {}),
         ...(Object.keys(captureErrors).length > 0 ? { captureErrors } : {}),
       };
-      atomicWriteFile(join(this.directory, `${stem}.json`), `${JSON.stringify(artifact, null, 2)}\n`);
-      if (error !== undefined && diagnosticError(error).category !== "cancelled") {
+      const serialized = `${JSON.stringify(artifact, null, 2)}\n`;
+      const screenshot = screenshotResult.status === "fulfilled" ? screenshotResult.value : undefined;
+      withRetentionLock(directoryRoot, () => {
+        if (!pruneManagedCaptures(directoryRoot, Buffer.byteLength(serialized), failed)) {
+          throw new ChatGptResponseEvidenceStorageError("response_evidence_archive_full");
+        }
+        atomicWriteFile(join(this.directory, `${stem}.json`), serialized);
+        if (screenshot) {
+          if (pruneManagedCaptures(directoryRoot, screenshot.byteLength, false)) {
+            atomicWriteFile(join(this.directory, `${stem}.png`), screenshot);
+          } else {
+            diagnosticEvent("warning", "browser.diagnostic_screenshot_omitted", { traceId: this.traceId, reason: "response_evidence_archive_full" });
+          }
+        }
+      });
+      if (failed) {
         const modelVerification = chatGptModelFailureEvidence(error);
         const reference = persistChatGptResponseEvidence(this.root,
           { ...artifact, ...(modelVerification ? { modelVerification } : {}) }, "browser-failure.private.json");
@@ -388,11 +560,25 @@ export class ChatGptBrowserDiagnostics {
       }
       console.info(`[chatgpt-web] browser diagnostic trace=${this.traceId} checkpoint=${stem} path=${this.directory}`);
     } catch (captureError) {
+      if (failed) {
+        const reason = captureError instanceof ChatGptResponseEvidenceStorageError ? captureError.code : "response_evidence_write_failed";
+        const failure = diagnosticError(error);
+        const metadata = { traceId: this.traceId, checkpoint: browserDiagnosticCheckpoint(checkpoint), code: failure.code, causeCode: failure.cause?.code };
+        diagnosticEvent("warning", "browser.response_evidence_degraded", minimalMetadata(metadata, reason, "browser-failure.private.json"));
+        try { persistMinimalMetadata(managedRoot(this.root), metadata, reason, "browser-failure.private.json"); }
+        catch { /* The safe event above remains available even on filesystem failure. */ }
+      }
       console.warn(
         `[chatgpt-web] browser diagnostic capture failed trace=${this.traceId}`
         + ` checkpoint=${browserDiagnosticCheckpoint(checkpoint)}:`
         + ` ${captureError instanceof Error ? captureError.message : String(captureError)}`,
       );
+    } finally {
+      if (started && --this.captures === 0) {
+        // Atomic terminal publication is the last write. Until then other helpers see active.
+        try { writeState(this.directory, this.failed ? "failed" : "completed"); } catch { /* Still protected. */ }
+        pruneBrowserDiagnostics(this.root);
+      }
     }
   }
 }

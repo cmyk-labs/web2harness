@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { decodeCompactionSummary, isReadableCompactionSummaryText, SUMMARY_PREFIX } from "../../../responses/compaction";
 import type { CodexParsedRequest } from "../../../types";
 import type { ChatGptTurnIdentity, ChatGptTurnUserRevision } from "../prompt/environment";
-import { readNativeThreadDelegation } from "../../../responses/native-context";
+import { isNativeUserGoalUpdate, readNativeThreadDelegation } from "../../../responses/native-context";
 
 interface CompletedCheckpoint {
   summaryHash: string;
@@ -42,9 +42,11 @@ export function rememberCompactionContinuation(
   // scope and canonical source history.
   const input = (parsed._rawBody as { input?: Array<Record<string, unknown>> } | undefined)?.input;
   const previous = recoverCompactionInstruction(parsed, identity);
-  const sourceItem = Array.isArray(input) ? input.find(item => item && item.id === sources[0]!.itemId
+  const source = sources[0];
+  const sourceItem = Array.isArray(input) ? input.find(item => item && item.id === source.itemId
+    && (source.nativeTurnId === undefined || isNativeUserGoalUpdate(item))
     && digest([(item.internal_chat_message_metadata_passthrough as { turn_id?: unknown } | undefined)?.turn_id,
-      item.type === "function_call_output" ? item.output : item.content]) === sourceDigest(sources[0]!)) : undefined;
+      item.type === "function_call_output" ? item.output : item.content]) === digest([source.nativeTurnId ?? source.turnId, source.content])) : undefined;
   const metadata = sourceItem?.internal_chat_message_metadata_passthrough as {
     turn_id?: unknown; content_item_kinds?: unknown;
   } | undefined;
@@ -52,7 +54,7 @@ export function rememberCompactionContinuation(
     && typeof sourceItem.id === "string" && !!sourceItem.id
     && typeof metadata?.turn_id === "string" && !!metadata.turn_id.trim()
     && Array.isArray(metadata.content_item_kinds) && metadata.content_item_kinds.length === 1
-    && metadata.content_item_kinds[0] === "goal.internal_context";
+    && (metadata.content_item_kinds[0] === "goal.internal_context" || isNativeUserGoalUpdate(sourceItem));
   const sourceWasSyntheticInstruction = nativeGoal || !!(sourceItem && readNativeThreadDelegation(sourceItem))
     || previous?.sourceWasSyntheticInstruction === true && previous.source.itemId === sources[0].itemId
       && sourceDigest(previous.source) === sourceDigest(sources[0]);
@@ -81,6 +83,28 @@ export function recoverCompactionInstruction(
   const accepted = acceptedCheckpoint(parsed, identity);
   return accepted ? { source: structuredClone(accepted.checkpoint.source), summaryIndex: accepted.summaryIndex,
     sourceWasSyntheticInstruction: accepted.checkpoint.sourceWasSyntheticInstruction } : undefined;
+}
+
+/** Upstream beee796101f4 (MIT), #935: history source for pre-turn compaction only.
+ * This never authorizes ordinary replay under a new execution turn.
+ */
+export function previousCompletedCompactionSource(
+  parsed: CodexParsedRequest,
+  identity: ChatGptTurnIdentity,
+): ChatGptTurnUserRevision | undefined {
+  const current = scope(parsed, identity);
+  if (!parsed._compactionRequest || !current || checkpoints.has(current)) return undefined;
+  let source: ChatGptTurnUserRevision | undefined;
+  for (const key of [...checkpoints.keys()]) {
+    const [threadId, turnId] = JSON.parse(key) as string[];
+    if (threadId !== identity.threadId || turnId === identity.turnId
+      || key !== scope(parsed, { ...identity, turnId })) continue;
+    const previous = acceptedCheckpoint(parsed, { ...identity, turnId });
+    if (!previous) continue;
+    if (source) return undefined;
+    source = previous.checkpoint.source;
+  }
+  return source ? structuredClone(source) : undefined;
 }
 
 function acceptedCheckpoint(

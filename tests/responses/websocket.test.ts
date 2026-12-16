@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 import { createResponsesWebSocketAdapter, type ResponsesWebSocketData, type ResponsesWebSocketOptions, type WebSocketDiagnostic } from "../../src/responses/websocket";
+import { bridgeToResponsesSSE } from "../../src/responses/stream";
 
 type Event = Record<string, any>;
 const encoder = new TextEncoder();
@@ -193,10 +194,50 @@ async function fixture(options: ResponsesWebSocketOptions) {
       },
     };
   }
-  return { adapter, connect };
+  return { adapter, connect, url: `ws://127.0.0.1:${server.port}/v1/responses` };
 }
 
 describe("Responses WebSocket HTTP transport", () => {
+  test("large Unicode final prose crosses the default event and socket backpressure path without truncation", async () => {
+    const text = "中".repeat(5_000_001);
+    let requests = 0;
+    const f = await fixture({ dispatch: async () => {
+      requests++;
+      return new Response(bridgeToResponsesSSE((async function* () {
+        yield { type: "text_delta" as const, text, phase: "final_answer" as const };
+        yield { type: "done" as const, stopReason: "stop" as const, endTurn: true };
+      })(), "exact-native-model"), { headers: { "content-type": "text/event-stream" } });
+    } });
+    // Use an independent client process. Bun 1.4.0's in-process Windows client
+    // stalls on this large frame; a standalone Node client also verifies actual wire bytes.
+    const child = Bun.spawn(["node", "-e", `
+      const socket = new WebSocket(process.argv[1]);
+      const expected = "中".repeat(5000001);
+      let delta = "", complete = false;
+      const timer = setTimeout(() => { console.log(JSON.stringify({ timeout: true })); process.exit(2); }, 15000);
+      socket.onopen = () => socket.send(JSON.stringify({ type: "response.create", model: "exact-native-model", input: [] }));
+      socket.onmessage = raw => {
+        const event = JSON.parse(String(raw.data));
+        if (event.type === "error") { console.log(JSON.stringify({ error: event.error?.code })); process.exit(3); }
+        if (event.type === "response.output_text.delta") delta += event.delta;
+        if (event.type === "response.completed") {
+          complete = true; clearTimeout(timer);
+          const exact = delta === expected && event.response.output[0].content[0].text === expected;
+          console.log(JSON.stringify({ exact, status: event.response.status, chars: delta.length }));
+          socket.close(); process.exit(exact ? 0 : 4);
+        }
+      };
+      socket.onerror = () => process.exit(5);
+      socket.onclose = () => { if (!complete) process.exit(6); };
+    `, f.url], { stdout: "pipe", stderr: "pipe" });
+    try {
+      const output = await new Response(child.stdout).text();
+      expect(await child.exited).toBe(0);
+      expect(JSON.parse(output.trim())).toEqual({ exact: true, status: "completed", chars: 5_000_001 });
+      expect(requests).toBe(1);
+    } finally { if (child.exitCode === null) child.kill(); }
+  }, 30_000);
+
   test("generate:false dispatches prepareOnly with exact request fields and connection headers", async () => {
     const requests: { request: Request; body: Event; options?: { prepareOnly?: boolean } }[] = [];
     let generations = 0;

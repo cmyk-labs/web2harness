@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const {
   WINDOWS_RENAME_RETRY_DELAYS_MS,
   renameAtomicFile,
+  renameAtomicFileAsync,
 } = require("../../electron/common/atomic-file.cjs");
 
 test("atomic replacement retries bounded transient Windows file locks", () => {
@@ -62,4 +63,18 @@ test("atomic replacement never retries a structural filesystem failure", () => {
     },
   }), /missing parent/);
   assert.equal(attempts, 1);
+});
+
+test("async atomic rename shares the Windows lock budget and stops on unrelated errors", async () => {
+  for (const [platform, code, retry] of [["win32", "EBUSY", true], ["win32", "EACCES", true],
+    ["win32", "EPERM", true], ["win32", "ENOENT", false], ["linux", "EBUSY", false]]) {
+    const waits = [], error = Object.assign(new Error("locked"), { code });
+    let attempts = 0;
+    await assert.rejects(renameAtomicFileAsync("source", "destination", { platform,
+      async rename() { attempts++; throw error; },
+      async wait(ms) { waits.push(ms); },
+    }), e => e === error);
+    assert.deepEqual(waits, retry ? WINDOWS_RENAME_RETRY_DELAYS_MS : []);
+    assert.equal(attempts, waits.length + 1);
+  }
 });

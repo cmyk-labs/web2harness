@@ -24,14 +24,40 @@ function familyError(family: ChatGptWebModelFamily, cause?: unknown): ChatGptWeb
   );
 }
 
-function familyOption(menu: EffortMenu, family: ChatGptWebModelFamily) {
-  return menu.menu.getByRole("menuitemradio", {
+async function familyOption(menu: EffortMenu, family: ChatGptWebModelFamily) {
+  const explicit = menu.menu.getByRole("menuitemradio", {
     name: family === "5.6" ? /^GPT[-\s]?5\.6\s+Sol(?:\s+Pro)?$/i
-      // Simplified/Traditional Chinese and Japanese share 最新; Korean uses 최신.
-      : /^(?:Latest|最新|최신|(?:GPT[-\s]?)?6(?:\s+Astra)?(?:\s+Pro)?)$/i,
+      : /^(?:GPT[-\s]?)?6(?:\s+Astra)?(?:\s+Pro)?$/i,
     exact: true,
     includeHidden: true,
   });
+  // Adapt the named-row-first pattern from miuuyy/codex-chatgpt-web (MIT),
+  // https://github.com/miuuyy/codex-chatgpt-web/commit/783181931a60c6cbaba50010e2e78fc9cfd58833
+  // (src/chatgpt-ui/model-picker.ts).
+  // Current pickers expose Latest AND an explicit 6. Prefer the exact family;
+  // duplicate/disabled explicit rows must not fall back to a rolling alias.
+  if (await explicit.count() > 0) return explicit;
+  // Adapted for Web2Harness from miuuyy/codex-chatgpt-web (MIT, see LICENSES).
+  // https://github.com/miuuyy/codex-chatgpt-web/commit/d9f98fd8260776f36e5c36757366e2aacd2fe327
+  if (family === "5.6") {
+    const plain = menu.menu.getByRole("menuitemradio", { name: /^GPT[-\s]?5\.6$/i, exact: true, includeHidden: true });
+    // A retirement notice may be announced with the title. An explicit accessible name still wins.
+    return plain.or(menu.menu.locator('[role="menuitemradio"]:not([aria-label], [aria-labelledby]):has('
+      + '> [data-menu-row-content] > div:only-of-type > span:first-child:not([hidden], [aria-hidden="true"])'
+      + ':text-is("GPT-5.6") + span:last-child)'));
+  }
+  return menu.menu.getByRole("menuitemradio", {
+    // Legacy picker only. The final version/name/effort check remains mandatory.
+    name: /^(?:Latest|最新|최신)$/i, exact: true, includeHidden: true,
+  });
+}
+
+// Adapted for Web2Harness from miuuyy/codex-chatgpt-web (MIT, see LICENSES).
+// https://github.com/miuuyy/codex-chatgpt-web/commit/3b666c136f6849221f64d40b28b1e4570b0d3be8
+async function activatePickerRow(row: EffortMenu["menu"], signal?: AbortSignal) {
+  const options = { timeout: CHATGPT_UI_ACTION_TIMEOUT_MS, signal };
+  if (await row.getAttribute("data-radix-collection-item", options) !== null) await row.press("Enter", options);
+  else await row.click(options);
 }
 
 /** Model and effort are separate browser controls; a generic Pro label proves neither family. */
@@ -43,9 +69,17 @@ export async function selectChatGptModelFamily(
 ): Promise<EffortMenu> {
   try {
     signal?.throwIfAborted();
-    const option = familyOption(menu, family);
-    if (await option.count() > 1) throw familyError(family);
-    if (await option.count() === 1 && await option.getAttribute("aria-checked", { timeout: CHATGPT_UI_ACTION_TIMEOUT_MS }) === "true") { diagnosticEvent("info", "browser.model_family_verified", { modelFamily: family, outcome: "already-selected" }); return menu; }
+    let option = await familyOption(menu, family);
+    const count = await option.count();
+    diagnosticEvent("info", "browser.model_family_selection_state", {
+      modelFamily: family, stage: "family_radio", checks: { radio: { count } },
+    });
+    if (count > 1) throw familyError(family);
+    if (count === 1 && await option.getAttribute("aria-checked", { timeout: CHATGPT_UI_ACTION_TIMEOUT_MS }) === "true") {
+      if (!await option.isEnabled({ timeout: CHATGPT_UI_ACTION_TIMEOUT_MS, signal })) throw familyError(family);
+      diagnosticEvent("info", "browser.model_family_verified", { modelFamily: family, outcome: "already-selected" });
+      return menu;
+    }
     // The attached radio rows are inert while this composer-owned advanced view is collapsed.
     const powerView = menu.menu.locator('[data-model-picker-view]');
     if (await powerView.count() === 1) {
@@ -60,15 +94,36 @@ export async function selectChatGptModelFamily(
       } else if (view !== "advanced") throw familyError(family);
     } else {
       const trigger = menu.menu.locator('[role="menuitem"][aria-expanded][aria-hidden="false"]');
-      if (await powerView.count() !== 0 || await trigger.count() !== 1) throw familyError(family);
+      const triggerCount = await trigger.count();
+      if (count === 0 && triggerCount === 0 && await menu.menu.count() === 0) {
+        throw new ChatGptModelMenuObservationUnavailableError("ChatGPT model picker unmounted during family selection");
+      }
+      if (await powerView.count() !== 0 || triggerCount !== 1) throw familyError(family);
       if (await trigger.getAttribute("aria-expanded", { timeout: CHATGPT_UI_ACTION_TIMEOUT_MS }) === "false") {
         signal?.throwIfAborted();
         await trigger.click({ timeout: CHATGPT_UI_ACTION_TIMEOUT_MS, signal });
       }
     }
+    // The advanced list can mount its older rows only when expanded.
+    // Re-resolve after the view switch since the preferred explicit row may have changed.
+    option = await familyOption(menu, family);
+    if (family === "5.6" && (await option.count() === 0 || !await option.isVisible())) {
+      const advanced = menu.menu.locator(':scope[data-model-picker-view="advanced"], [data-model-picker-view="advanced"]');
+      if (await advanced.count() === 1) {
+        const collapsed = advanced.locator('[role="menuitem"][aria-expanded="false"]'
+          + ':not([data-model-picker-view-toggle], [data-reasoning-slider], [inert] *, [aria-hidden="true"] *)').filter({ visible: true });
+        const groups = await collapsed.count();
+        if (groups > 1) throw familyError(family);
+        if (groups === 1) {
+          await activatePickerRow(collapsed, signal);
+          option = await familyOption(menu, family);
+        }
+      }
+    }
     await option.waitFor({ state: "visible", timeout: CHATGPT_MODEL_CONTROL_SETTLE_MS, signal });
     signal?.throwIfAborted();
-    await option.click({ timeout: CHATGPT_UI_ACTION_TIMEOUT_MS, signal });
+    if (!await option.isEnabled({ timeout: CHATGPT_UI_ACTION_TIMEOUT_MS, signal })) throw familyError(family);
+    await activatePickerRow(option, signal);
     diagnosticEvent("info", "browser.model_family_action", { modelFamily: family, outcome: "action-returned" });
     // Choosing a family returns the open picker to its slider. Keep that surface:
     // Escape followed by an immediate reopen races the outgoing menu's cleanup.
@@ -77,7 +132,7 @@ export async function selectChatGptModelFamily(
     const deadline = Date.now() + 15_000;
     do {
       signal?.throwIfAborted();
-      const current = familyOption(selected, family);
+      const current = await familyOption(selected, family);
       const state = await current.evaluateAll(rows => ({ count: rows.length, checked: rows[0]?.getAttribute("aria-checked") }));
       if (state.count > 1) throw familyError(family);
       if (state.count === 1 && state.checked === "true") { diagnosticEvent("info", "browser.model_family_verified", { modelFamily: family, outcome: "verified" }); return selected; }
@@ -104,12 +159,15 @@ export function chatGptModelFamilyMatches(
 function modelDescriptionChecks(descriptions: readonly string[], family: ChatGptWebModelFamily, effort: ChatGptWebAdapterEffort) {
   // An older Latest picker can still use 5.6 below Pro. That does not prove a GPT-6 request.
   const expectedName = family === "6" && effort === "max" ? "astra" : "sol";
-  // Adapted from miuuyy/codex-chatgpt-web 6f43747 (MIT): require the exact effort,
+  // Adapted from miuuyy/codex-chatgpt-web (MIT): require the exact effort,
   // and normalize only an identical version repeated across separate header labels.
+  // https://github.com/miuuyy/codex-chatgpt-web/commit/6f43747eb5585ca623c0617e729826dfd680c5b7
+  // Explicit numeric rows can also repeat a bare version: "6" + "6 Instant".
+  // Conflicting versions, names, efforts and further repeated tokens still fail.
   const expectedMode = { low: "instant", medium: "medium", high: "high", xhigh: "extra high", max: "pro" }[effort];
   return descriptions.map(text => {
     const normalized = text.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g, " ").trim()
-      .replace(/^((?:GPT[-\s]?)?(\d+(?:\.\d+)?)\s+(?:Sol|Astra))\s+(?:GPT[-\s]?)?\2\s+/i, "$1 ");
+      .replace(/^((?:GPT[-\s]?)?(\d+(?:\.\d+)?)(?:\s+(?:Sol|Astra))?)\s+(?:GPT[-\s]?)?\2\s+/i, "$1 ");
     const match = /^(?:GPT[-\s]?)?(\d+(?:\.\d+)?)(?:\s+(Sol|Astra))?\s+([^\p{P}]+)(?:\p{P}|$)/iu.exec(normalized);
     let mode = match?.[3]?.trim().toLowerCase();
     // Exact Simplified Chinese picker labels share the existing English effort checks.
@@ -162,7 +220,7 @@ export async function assertChatGptModelFamily(
       signal?.throwIfAborted();
       attempts++;
       stage = "family_radio";
-      const option = familyOption(menu, family);
+      const option = await familyOption(menu, family);
       const radio = await option.evaluateAll(rows => ({ count: rows.length,
         checked: rows.length === 1 && rows[0]!.getAttribute("aria-checked") === "true" }));
       checks = { radio };

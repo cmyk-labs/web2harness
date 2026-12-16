@@ -30,6 +30,9 @@ export async function runQueueSmoke({context,origin,out,check,errors}) {
       await finish(ticket);
       await queue.request('native-delivery',{...ticket,delivery:{deliveryState,sequence:1}});
     }
+    const incomplete=await add('native_response_incomplete','launcher-smoke');
+    await queue.request('settle',{...incomplete,outcome:'failed',reason:'chatgpt_output_limit'});
+    await queue.request('native-delivery',{...incomplete,delivery:{deliveryState:'response_incomplete',sequence:1}});
     const isolated=await add('isolated','launcher-smoke');
     ownedResources.add('queue_isolated');
     const isolatedPermit=(await queue.request('send-begin',isolated)).permit;
@@ -104,6 +107,11 @@ export async function runQueueSmoke({context,origin,out,check,errors}) {
     await panel.screenshot({path:join(out,'queue-send-reconcile-en.png')});
     await queue.request('send-end',{...first,permit,outcome:'unknown'});
     await queue.request('settle',{...first,outcome:'failed',reason:'chatgpt_send_outcome_unknown'});
+    const blocked=await add('unsent-blocked',group);
+    await panel.getByText('Not sent: dispatch paused',{exact:true}).waitFor();
+    check('Paused unsent work stays queued and cancellable without a Web slot',
+      (await queue.request('poll',blocked)).record.state==='queued' && queue.snapshot().active===0
+      && await panel.getByRole('button',{name:'Cancel',exact:true}).count()===1);
     await panel.getByRole('alert').getByText(/Send outcome unknown/).waitFor();
     check('Unknown sends expose the blocking task and preserve recovery confirmation',
       await panel.getByRole('button',{name:/Blocking task logs/}).count()===1
@@ -111,7 +119,9 @@ export async function runQueueSmoke({context,origin,out,check,errors}) {
     await panel.screenshot({path:join(out,'queue-send-unknown-en.png')});
     await page.locator('.language-toggle').click();
     await panel.getByRole('alert').getByText(/发送结果未知/).waitFor();
+    await panel.getByText('未发送：队列已暂停',{exact:true}).waitFor();
     await panel.screenshot({path:join(out,'queue-send-unknown-zh.png')});
+    await finish(blocked);
     await queue.control('recover', undefined, queue.snapshot().recoveryToken);
     await panel.getByRole('alert').waitFor({state:'detached'});
     await panel.getByText('暂无任务',{exact:true}).waitFor();
@@ -122,6 +132,9 @@ export async function runQueueSmoke({context,origin,out,check,errors}) {
     await session.selectOption('launcher-smoke');
     await panel.locator('td').filter({hasText:/^gpt-5\.6-sol/}).first().waitFor();
     await panel.getByText('原生回复校验失败',{exact:true}).waitFor();
+    await panel.getByText('已保留未完成回复',{exact:true}).waitFor();
+    check('Chinese incomplete delivery remains a failed web result with preserved content',
+      (await panel.locator('tbody tr').filter({hasText:'已保留未完成回复'}).innerText()).includes('失败'));
     check('Completed web work exposes native validation failure separately',await panel.locator('tbody tr').filter({hasText:'网页完成'}).count()===3);
     check('Historical native receipts do not invent delivery success',await panel.getByText('交付未确认',{exact:true}).count()===1);
     check('Writing the response is not claimed as Codex execution',(await panel.getByText('响应已写出',{exact:true}).getAttribute('title')).includes('不代表 Codex 已接收或执行工具'));
@@ -130,6 +143,9 @@ export async function runQueueSmoke({context,origin,out,check,errors}) {
     await panel.screenshot({path:join(out,'queue-native-delivery-zh.png')});
     await page.locator('.language-toggle').click();
     await panel.getByText('Native reply validation failed',{exact:true}).waitFor();
+    await panel.getByText('Incomplete reply preserved',{exact:true}).waitFor();
+    check('English distinguishes preserved incomplete content from successful delivery',
+      (await panel.locator('tbody tr').filter({hasText:'Incomplete reply preserved'}).innerText()).includes('Failed'));
     check('English distinguishes web completion from response delivery',await panel.getByText('Response written',{exact:true}).count()===1 && await panel.getByText('Delivery unconfirmed',{exact:true}).count()===1);
     check('English isolated-send label does not claim remote completion',
       (await panel.getByText('Task isolated',{exact:true}).getAttribute('title')).includes('outcome remains unknown'));

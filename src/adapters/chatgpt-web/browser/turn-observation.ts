@@ -9,6 +9,34 @@ export const CHATGPT_EMPTY_RESPONSE_GRACE_MS = 10_000;
 /** Starts only after normal generation completion; independent of the generation deadline. */
 export const CHATGPT_RESPONSE_EXTRACTION_TIMEOUT_MS = 120_000;
 
+// Adapted from miuuyy/codex-chatgpt-web ffe041f (MIT), issue #885. A delayed final
+// can arrive well after Stop disappears. Bound only unresolved fallback observation.
+export const CHATGPT_RESPONSE_RECOVERY_IDLE_MS = 10 * 60_000;
+
+export class ChatGptResponseRecovery {
+  private idle?: { kind: "network" | "unconfirmed"; text: string; since: number };
+
+  update(state: {
+    kind: "network" | "unconfirmed" | undefined;
+    running: boolean;
+    text: string;
+    traceAdvanced: boolean;
+    externalProgressLive: boolean;
+  }, now = Date.now() - chatGptSuspensionClock.suspendedMs()) {
+    const { kind, text } = state;
+    // An interrupted fetch can leave a stale Stop control. A real stream resume clears
+    // kind, while new page content or tool activity starts a fresh observation window.
+    if (!kind || state.externalProgressLive || (kind === "unconfirmed" && state.running)) {
+      this.idle = undefined;
+    } else if (state.traceAdvanced || this.idle?.kind !== kind || this.idle.text !== text) {
+      this.idle = { kind, text, since: now };
+    } else if (now - this.idle.since >= CHATGPT_RESPONSE_RECOVERY_IDLE_MS) {
+      return kind === "network" ? "chatgpt_request_network_failed" : "chatgpt_completion_unconfirmed";
+    }
+    return undefined;
+  }
+}
+
 /**
  * Detects that this process was suspended (system sleep) by watching for gaps in a steady tick.
  * On Apple Silicon the monotonic clock keeps advancing through sleep, so elapsed time alone cannot

@@ -1,8 +1,15 @@
 type Json = Record<string, any>;
 
+/** ChatGPT's document presentation wraps a whole reply in a directive its page renders as a
+ * card. That wrapper is not answer text. Several documents, or anything outside one, stay as sent. */
+export function unwrapWritingBlock(text: string): string {
+  const body = /^\s*:::writing\{[^\n]*\}\n([\s\S]*)\n:::\s*$/.exec(text)?.[1];
+  return body === undefined || /^:::writing\{/m.test(body) ? text : body;
+}
+
 /** Convert the observed complete public representation. Offsets are Unicode code points,
  * never UTF-16 indices; no Unicode normalization or cross-representation equality test. */
-export function responseContent(message: { parts?: string[]; fallback?: Json; references: unknown[]; citations: unknown[] }): string {
+export function responseContent(message: { parts?: string[]; fallback?: Json; references: unknown[]; citations: unknown[] }, allowEmpty = false): string {
   const fallback = message.fallback;
   let text: string;
   if (fallback && Object.hasOwn(fallback, "fallbackMarkdown")) {
@@ -13,6 +20,12 @@ export function responseContent(message: { parts?: string[]; fallback?: Json; re
     text = message.parts.join("");
   }
   if (message.citations.length) throw Error("response_citations_unsupported");
+  // Ordinary prose needs no code-point projection. Avoid a second full-size array for
+  // long answers; references alone need semantic offset validation.
+  if (!message.references.length) {
+    if (!allowEmpty && !text.trim()) throw Error("response_empty");
+    return text;
+  }
   const codepoints = Array.from(text);
   const replacements: Array<{ start: number; end: number; text: string }> = [];
   const ranges: Array<{ start: number; end: number }> = [];
@@ -48,6 +61,6 @@ export function responseContent(message: { parts?: string[]; fallback?: Json; re
   replacements.sort((a, b) => a.start - b.start);
   for (const replacement of replacements.reverse()) codepoints.splice(replacement.start, replacement.end - replacement.start, replacement.text);
   text = codepoints.join("");
-  if (!text.trim()) throw Error("response_empty");
+  if (!allowEmpty && !text.trim()) throw Error("response_empty");
   return text;
 }

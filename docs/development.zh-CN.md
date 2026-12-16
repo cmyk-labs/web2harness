@@ -134,9 +134,11 @@ bun run check-version
 
 `dev-notes/` 仅用于需要跨会话接续的复杂工作。每个进行中的主题使用一份 `dev-notes/<topic>.md`，文件名稳定且能说明主题。跨日期、跨 agent 复用，由协调者整合有价值的子任务结果。普通小改、状态回复、机械 Git 操作及单个子任务不单独建档。不要求永久索引、模板或 worklog／changes／incidents 层级，目录可以为空。
 
-恢复相关工作时，对照工作树和原始证据核实对应记录。修改记录的更新时间不会使旧验证结果重新有效；保留原观察时间，并说明继续适用的依据。
+开头写清当前决定、范围、阻塞和下一步，直接替换过时状态。维护者要求清单时，用清单跟踪里程碑和完成依据，交接记录只引用清单，避免重复叙述经过。精简记录前，将独有证据保存在私有存储中，核验副本并留下可定位的引用。
 
-一份记录只需包含：
+恢复任务时，对照当前授权、工作树和原始证据核实记录。历史授权仅在原范围内有效，控制 DEV 资源前重新核实归属。保留原观察时间，说明旧证据继续适用的依据。区分候选指纹变化与应用行为变化。
+
+交接记录保留恢复工作所需的关键信息即可。
 
 - 目标、范围及可观察的完成条件。
 - 进度和相关代码位置；仍影响工作的有效决定、用户纠正及已排除方案。
@@ -201,7 +203,9 @@ bun test ./tests/adapters/chatgpt-web/conversation/retained-compaction.test.ts
 node --test launcher/tests/installation/runtime-install.test.cjs
 ```
 
-避免使用可能匹配忽略目录内源码副本的裸测试名称过滤器。在 Windows 的 Bun 1.4.0 下，先等待 broker I/O 完成再断言；管道失败使用 `node:assert/strict` 的 `rejects`。Bun 的 Promise matcher 在管道回调中可能挂起。保留结果与错误断言，既运行受影响的单独用例，也运行完整套件。
+避免使用可能匹配忽略目录内源码副本的裸测试名称过滤器。在 Windows 的 Bun 1.4.0 下，先等待 broker I/O 完成再断言；管道失败使用 `node:assert/strict` 的 `rejects`。Bun 的 Promise matcher 在管道回调中可能挂起。Playwright 通过管道驱动的 DOM 检查也会受影响：等待中的 `.resolves`／`.rejects` matcher 可能阻塞其 immediate 回调（[Bun #45629](https://github.com/oven-sh/bun/issues/45629)）。应先等待结果，或改用 Node 的异步断言，不通过延长产品或夹具时限补偿。保留结果与错误断言，既运行受影响的单独用例，也运行完整套件。
+
+模型选择器 DOM 夹具使用 `tests/fixtures/dom-browser.ts`：由专用 Node host 持有全新的临时 Chromium profile，Bun 通过 loopback CDP 连接，与桌面应用的浏览器归属边界一致。这样不把这些检查绑定到 Bun 的额外子进程管道生命周期；长时直接启动夹具曾出现间歇性提前断开，具体上游根因尚未确定。共享模型选择实现、断言和测试时限均不变。teardown 断开 CDP，仅请求该夹具 host 关闭其浏览器，在确认正常退出和 canonical 路径后删除逐项自有 profile，绝不使用应用浏览器 profile。这些 CDP 夹具不认证由 Bun 直接启动 Chromium 的长时稳定性。
 
 `bun run app:package` 构建原生桌面包。`bun run app:smoke` 执行平台包检查，在 Windows 上会真实运行 NSIS 安装器。包含安装行为的检查只能在一次性虚拟机或专用测试系统中运行。用于验收前先阅读[发布验证](release.zh-CN.md)。
 
@@ -295,6 +299,8 @@ DEV 仅向其独立 Codex home 写入路由和中断 hook，监管相同的 daem
 
 不得为通过测试修改全局 Codex/Bun/Electron、系统凭据、系统沙箱用户、服务、防火墙、代理、DNS、共享网络设置或无关项目。故障注入不得断开整机网络或修改共享浏览器上下文。不得按进程名取消、扫端口清理，或在未验证 DEV 归属时终止进程树。
 
+需要直接回环连接重置／断开语义的夹具使用`tests/fixtures/isolated-network-process.ts`：仅在专用夹具子进程中、Bun捕获传输设置前移除代理环境变量。不改变父进程环境、应用的代理选择或共享网络配置。代理返回的HTTP错误不能作为直接套接字重置的证据。
+
 不授权批量删除或通用工作区清理。夹具收尾只能在核实解析后的路径后，移除该测试创建、明确归属的单个临时工件。保留已有配置、工作区和证据。无法满足上述边界的安装、更新、全新安装、升级与系统服务测试必须使用一次性虚拟机或专用测试系统。
 
 DEV 凭据独立获取并使用文件存储。Codex 自动审批（`--approve-for-me`）会调用原生模型，需要 DEV `codex-home` 中的 DEV Codex 凭据；缺少时报 `native_websocket_auth_required`，命令不会执行。DEV ChatGPT 网页退出登录时，维护者授权将本地桌面 ChatGPT 网页登录态复用到独立 DEV 浏览器配置中，也适用于后续 DEV 测试。先核对来源和目的地，源配置保持不变，只转移该用途所需登录态；私有证据保存在忽略目录，不输出凭据。DEV 登录仍有效时无须转移。此例外不包含生产 Codex 认证、MCP 配置、插件、历史或活动任务 ID。需要 Windows 沙箱覆盖项时，只应用于 DEV 子命令；不得禁用沙箱或修改机器/生产设置。
@@ -370,7 +376,7 @@ bun run src/cli.ts dev list
 | `/reset yes` | 重置命名模拟会话。 |
 | `/help`、`/exit` | 显示命令或退出。 |
 
-在 DEV 的运行参数中配置上下文文件兜底、对话复用和历史记录，在偏好设置中配置技能作为文件，在连接与模型中配置交互模式，其行为与常规运行相同。上下文文件兜底默认开启，预算默认网页安全预算，Triple 必须明确选择；迁移默认值时仅保留标记为用户选择的偏好。放得进一条浏览器消息的上下文直接发送，更大的分最多六条消息发送；只有无法分段的上下文才在开启兜底时使用 TXT 附件（UTF-8 小于 32 KiB 的从不作为附件）。所有附件必须完成处理后才发送，文件内容仍计入原有 token 预算。此功能需要 Automatic，且不支持 Luna。完整约定见[配置参考](reference.zh-CN.md)。
+在 DEV 的运行参数中配置上下文文件兜底、对话复用和历史记录，在偏好设置中配置技能作为文件，在连接与模型中配置交互模式，其行为与常规运行相同。上下文文件兜底默认开启，预算默认网页安全预算，Triple 必须明确选择；迁移默认值时仅保留标记为用户选择的偏好。放得进一条浏览器消息的上下文直接内联发送。可分段的请求最多使用六条消息，MCP Bridge 不分段。只有序列化后超过 32 KiB（UTF-8）、无法内联且无法分段的上下文才可使用已开启的 TXT 兜底。所有附件必须完成处理后才发送，文件内容仍计入原有 token 预算。此功能需要 Automatic，且不支持 Luna。完整约定见[配置参考](reference.zh-CN.md)。
 
 DEV setup支持 `--context-files` / `--no-context-files` 及 `--web-context-budget` / `--standard-context-budget` / `--context-triple-budget`。默认网页安全预算按账户确定（Pro窗口111193、95000时压缩，见[参考](reference.zh-CN.md#web-safe-context-budgets)）；标准窗口/可用/压缩为272000/258400/244800，三倍各乘三。只修改隔离配置，更改后重启对应DEV Codex。
 

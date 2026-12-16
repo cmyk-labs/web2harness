@@ -3,6 +3,8 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createContext, runInContext } from "node:vm";
 import type { Locator } from "playwright-core";
+import { CHATGPT_DOM_REVISION_ATTRIBUTES, type ChatGptResponseComponentAudit } from "../../../../src/adapters/chatgpt-web/browser/response-dom";
+import { safeDetail } from "../../../../launcher/shared/diagnostic-event.cjs";
 import { ChatGptBrowserWorker, ChatGptCompletionTracker, ChatGptVisibleTraceTracker } from "../../../../src/adapters/chatgpt-web/browser/browser-worker";
 import { ChatGptMarkdownBuffer, ChatGptMarkdownConsistencyError, type ChatGptMarkdownSegment } from "../../../../src/adapters/chatgpt-web/markdown";
 
@@ -17,6 +19,7 @@ type Snapshot = {
   responsePresent: boolean;
   contentState: "complete" | "partial" | "unsupported" | "absent";
   contentReason?: string;
+  componentAudit?: ChatGptResponseComponentAudit;
   visibleText: string;
   fullHtml: string;
   markdownSegments: ChatGptMarkdownSegment[];
@@ -43,6 +46,108 @@ test("complete DOM retains semantic images and separates decorations from unsupp
   expect((await snapshot(wrap('<p>Answer <span aria-hidden="true"><svg></svg></span></p>'))).contentState).toBe("complete");
   expect((await snapshot(wrap('<p>Answer</p><svg><text>semantic chart</text></svg>'))).contentState).toBe("unsupported");
   expect((await snapshot('<section id="turn"></section>')).contentState).toBe("absent");
+});
+
+test("component diagnostics retain only fixed types, counts and answer-root ordinals", async () => {
+  const response = await snapshot(`<section id="turn" data-message-id="PRIVATE_MESSAGE_ID">
+    <svg><text>PRIVATE_OUTSIDE</text></svg>
+    <div data-streaming-response-status><div class="markdown"><svg><text>PRIVATE_COMMENTARY</text></svg></div></div>
+    <div class="markdown" hidden><canvas>PRIVATE_HIDDEN_ROOT</canvas></div>
+    <div class="markdown PRIVATE_CLASS" data-PRIVATE_ATTRIBUTE="PRIVATE_VALUE">
+      <svg id="PRIVATE_NODE_ID" aria-label="PRIVATE_LABEL"><text>PRIVATE_BODY</text></svg>
+      <canvas>PRIVATE_CANVAS</canvas><iframe src="https://example.test/PRIVATE_URL"></iframe>
+      <audio src="https://example.test/PRIVATE_AUDIO"></audio><video title="PRIVATE_TITLE"></video>
+      <div class="chart-widget-container PRIVATE_WIDGET">PRIVATE_CHART</div>
+      <div data-code-block-preview-pane="PRIVATE_PREVIEW">PRIVATE_CODE</div>
+      <span role="link" data-destination="PRIVATE_DESTINATION">PRIVATE_LINK</span>
+      <private-component data-type="PRIVATE_TYPE">PRIVATE_UNKNOWN_COMPONENT</private-component>
+    </div>
+    <div class="markdown"><div data-chatgpt-copy-reference="PRIVATE_REFERENCE" data-markdown-copy="contents">
+      <span class="group/resource-row">PRIVATE_FILENAME</span>
+    </div></div>
+  </section>`);
+  expect(response.contentState).toBe("unsupported");
+  expect(response.contentReason).toBe("semantic_component_unsupported");
+  const audit = response.componentAudit!;
+  expect(audit).toMatchObject({ version: 1, answerRootCount: 2, matchCount: 9, blockingCount: 9,
+    excludedCount: 0, omittedComponents: 0, componentCounts: { svg: 1, canvas: 1, iframe: 1,
+      audio: 1, video: 1, chart: 1, code_preview: 1, unlinked_role_link: 1, unlinked_resource: 1 } });
+  expect(audit.components.map(item => [item.type, item.answerRootOrdinal])).toEqual([
+    ["svg", 0], ["canvas", 0], ["iframe", 0], ["audio", 0], ["video", 0], ["chart", 0],
+    ["code_preview", 0], ["unlinked_role_link", 0], ["unlinked_resource", 1],
+  ]);
+  expect(audit.components.every(item => !item.excluded && Object.values(item.exclusion).every(value => !value))).toBeTrue();
+  expect(safeDetail({ componentAudit: audit })).toEqual({ componentAudit: audit });
+  expect(JSON.stringify(audit)).not.toMatch(/PRIVATE|example\.test|private-component/);
+});
+
+test("component diagnostics distinguish decoration exclusions without relaxing resource guards", async () => {
+  const response = await snapshot(`<section id="turn"><div class="markdown">
+    <span aria-hidden="true"><svg></svg></span>
+    <span hidden><canvas></canvas></span>
+    <div data-markdown-copy="exclude"><iframe></iframe></div>
+    <button><svg></svg></button>
+    <span aria-hidden="true" hidden data-markdown-copy="exclude"><button><svg></svg></button></span>
+    <div aria-hidden="PRIVATE_NOT_TRUE"><video></video></div>
+    <div hidden><div data-chatgpt-copy-reference="PRIVATE_REFERENCE" data-markdown-copy="contents">
+      <span class="group/resource-row">PRIVATE_FILENAME</span>
+    </div></div>
+  </div></section>`);
+  const audit = response.componentAudit!;
+  expect(response.contentState).toBe("unsupported");
+  expect(audit).toMatchObject({ matchCount: 7, blockingCount: 2, excludedCount: 5 });
+  expect(audit.components).toEqual([
+    { type: "svg", answerRootOrdinal: 0, excluded: true, exclusion: { ariaHidden: true, hidden: false, copyExcluded: false, button: false } },
+    { type: "canvas", answerRootOrdinal: 0, excluded: true, exclusion: { ariaHidden: false, hidden: true, copyExcluded: false, button: false } },
+    { type: "iframe", answerRootOrdinal: 0, excluded: true, exclusion: { ariaHidden: false, hidden: false, copyExcluded: true, button: false } },
+    { type: "svg", answerRootOrdinal: 0, excluded: true, exclusion: { ariaHidden: false, hidden: false, copyExcluded: false, button: true } },
+    { type: "svg", answerRootOrdinal: 0, excluded: true, exclusion: { ariaHidden: true, hidden: true, copyExcluded: true, button: true } },
+    { type: "video", answerRootOrdinal: 0, excluded: false, exclusion: { ariaHidden: false, hidden: false, copyExcluded: false, button: false } },
+    { type: "unlinked_resource", answerRootOrdinal: 0, excluded: false, exclusion: { ariaHidden: false, hidden: true, copyExcluded: false, button: false } },
+  ]);
+  const decorations = await snapshot('<section id="turn"><div class="markdown"><p>Answer</p><button><svg></svg></button></div></section>');
+  expect(decorations.contentState).toBe("complete");
+  expect(decorations.componentAudit).toMatchObject({ matchCount: 1, blockingCount: 0, excludedCount: 1 });
+  expect<unknown>(safeDetail(audit)).toEqual(audit);
+  expect(JSON.stringify(audit)).not.toContain("PRIVATE");
+});
+
+test("bounded component details preserve all counts and cannot hide a later blocking root", async () => {
+  const response = await snapshot(`<section id="turn">
+    <div class="markdown"><button>${"<svg></svg>".repeat(40)}</button></div>
+    <div class="markdown"><svg class="chart-widget-container"></svg></div>
+  </section>`);
+  const audit = response.componentAudit!;
+  expect(response.contentState).toBe("unsupported");
+  expect(audit).toMatchObject({ answerRootCount: 2, matchCount: 42, blockingCount: 2,
+    excludedCount: 40, componentCounts: { svg: 41, chart: 1 }, omittedComponents: 10 });
+  expect(audit.components).toHaveLength(32);
+  expect(audit.components.filter(item => item.answerRootOrdinal === 0 && item.excluded)).toHaveLength(30);
+  expect(audit.components.slice(-2)).toMatchObject([
+    { type: "svg", answerRootOrdinal: 1, excluded: false },
+    { type: "chart", answerRootOrdinal: 1, excluded: false },
+  ]);
+  expect<unknown>(safeDetail(audit)).toEqual(audit);
+});
+
+test("component diagnostics preserve partial precedence and follow changed known attributes", async () => {
+  const html = '<section id="turn"><div class="markdown"><span id="target"><svg></svg></span></div></section>';
+  const frames = await snapshots(html, [
+    document => document.getElementById("target")!.setAttribute("data-markdown-copy", "exclude"),
+    document => document.getElementById("target")!.removeAttribute("data-markdown-copy"),
+    document => document.getElementById("target")!.setAttribute("data-code-block-preview-pane", "PRIVATE_VALUE"),
+  ]);
+  expect(frames.map(frame => frame.contentState)).toEqual(["unsupported", "complete", "unsupported", "unsupported"]);
+  expect(frames.map(frame => frame.componentAudit!.blockingCount)).toEqual([1, 0, 1, 2]);
+  expect(frames[3]!.componentAudit!.componentCounts.code_preview).toBe(1);
+  for (const body of ['<div class="cm-editor"><div class="cm-content">partial</div></div>', '<a>Pending destination</a>']) {
+    const response = await snapshot(`<section id="turn"><div class="markdown"><svg></svg>${body}</div></section>`);
+    expect(response.contentState).toBe("partial");
+    expect(response.componentAudit).toMatchObject({ matchCount: 1, blockingCount: 1 });
+  }
+  for (const attribute of ["data-markdown-copy", "data-chatgpt-copy-reference", "data-code-block-preview-pane"] as const) {
+    expect(CHATGPT_DOM_REVISION_ATTRIBUTES).toContain(attribute);
+  }
 });
 
 test("tool-only handoff completion still requires fresh UI evidence, a bound idle response and no MCP activity", () => {

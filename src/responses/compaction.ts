@@ -206,7 +206,13 @@ export function buildCompactV1Output(
         remaining -= text.length;
         retainedReversed.push({ ...block, type: "input_text", text });
       } else {
-        retainedReversed.push({ ...block, type: "input_text", text: text.slice(text.length - remaining) });
+        // Adapted from miuuyy/codex-chatgpt-web (MIT)
+        // https://github.com/miuuyy/codex-chatgpt-web/commit/d8cd542f69ce1c5a093bed6584f01a26f1a3fd39
+        // Advance past a split surrogate pair without exceeding the retained-text budget.
+        let start = text.length - remaining;
+        const code = text.charCodeAt(start);
+        if (code >= 0xdc00 && code <= 0xdfff) start++;
+        if (start < text.length) retainedReversed.push({ ...block, type: "input_text", text: text.slice(start) });
         remaining = 0;
       }
     }

@@ -24,7 +24,7 @@ export type QueuePhase = "preparing" | "running" | "waiting-user" | "waiting-too
 export type QueueState = QueuePhase | "queued" | "stopping" | "succeeded" | "failed" | "cancelled" | "timed-out";
 export type QueuePauseReason = "user" | "account_rate_limited" | "browser_unavailable" | "send_outcome_unknown";
 export type QueueSendProgress = "preflight" | "waiting_permit" | "sending" | "awaiting_ack" | "reconciling";
-export type NativeDeliveryState = "validation_failed" | "response_written" | "write_failed" | "delivery_failed";
+export type NativeDeliveryState = "validation_failed" | "response_written" | "response_incomplete" | "write_failed" | "delivery_failed";
 export interface NativeDeliveryUpdate { deliveryState: NativeDeliveryState; sequence: number }
 export interface QueueInput {
   id: string;

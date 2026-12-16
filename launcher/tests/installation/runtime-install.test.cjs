@@ -213,6 +213,45 @@ test("warm startup checks its receipt and four entry files without scanning the 
   }
 });
 
+test("a damaged temporary copy is checked before replacement and full diagnostics catches equal-size dependency damage", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "web2harness-runtime-copy-"));
+  const coreHome = path.join(root, "home");
+  const options = { app: { isPackaged: true, getVersion: () => "0.2.0" }, coreHome, resourcesPath: runtimeFixture(root) };
+  const originalCopy = fs.cpSync;
+  const dependency = path.join("app", "node_modules", "zod", "v4", "index.js");
+  try {
+    const installed = ensurePackagedRuntime(options);
+    const source = path.join(options.resourcesPath, "runtime");
+    fs.writeFileSync(path.join(source, "app", "cli.js"), "new");
+    writeRuntimeManifest(source);
+    const damage = (file, bytes) => {
+      fs.cpSync = (from, to, settings) => {
+        assert.equal(from, source);
+        assert.ok(path.resolve(to).startsWith(path.resolve(installed) + ".tmp-"));
+        originalCopy(from, to, settings);
+        fs.writeFileSync(path.join(to, file), bytes);
+      };
+    };
+    damage(path.join("app", "cli.js"), "bad");
+    assert.throws(() => ensurePackagedRuntime(options), /checksum mismatch/);
+    assert.equal(fs.readFileSync(path.join(installed, "app", "cli.js"), "utf8"), "cli");
+    damage(dependency, "bad-v4");
+    assert.equal(ensurePackagedRuntime(options), installed);
+    fs.cpSync = originalCopy;
+    assert.equal(fs.readFileSync(path.join(installed, dependency), "utf8"), "bad-v4");
+    await assert.rejects(prepareRuntimeInBackground({ app: options.app, verifyRoot: installed }), /checksum mismatch/);
+    assert.equal(fs.existsSync(installed + ".verified.json"), false);
+    assert.equal(ensurePackagedRuntime(options), installed);
+    assert.equal(fs.readFileSync(path.join(installed, dependency), "utf8"), "zod-v4");
+    assert.equal(fs.readFileSync(path.join(installed, "app", "cli.js"), "utf8"), "new");
+  } finally {
+    fs.cpSync = originalCopy;
+    assert.equal(path.dirname(path.resolve(root)), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(root).startsWith("web2harness-runtime-copy-"));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("background preparation preserves responsiveness and diagnostics detects non-entry corruption", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "web2harness-runtime-worker-"));
   const resourcesPath = runtimeFixture(root);

@@ -5,6 +5,7 @@ import type { BrokerToolRequest } from "./turn-broker";
 import { validateDeclaredToolCallBatch } from "./tool-call-policy";
 import { chatGptResponseFailure } from "../adapter-error";
 import { modelToolChoice } from "../../../responses/tool-choice";
+import type { TextContinuationDenial } from "./completion-fence";
 import { HANDOFF_V1, HANDOFF_V2, handoffProtocol, type HandoffProtocol } from "../../../../launcher/shared/handoff-protocol.cjs";
 
 export const TOOL_BATCH_HANDOFF_PROTOCOL = HANDOFF_V1;
@@ -77,6 +78,15 @@ export class ToolBatchHandoff {
   /** Automatic browser owner may commit observed prose; never bypass an unsealed batch. */
   get canAcceptBrowserReply(): boolean {
     return this.allowBrowserReply && !this.cancelled && !this.batch && !this.terminal;
+  }
+  /** Read-only eligibility: preserve the original inventory and explicit tool policy. */
+  get textContinuationDenial(): TextContinuationDenial | undefined {
+    if (this.cancelled || this.terminal) return "terminal";
+    if (this.batch) return "pending_batch";
+    if (!this.allowBrowserReply) return "unsupported";
+    try { validateDeclaredToolCallBatch(this.tools, this.policy, []); }
+    catch { return "tool_required"; }
+    return undefined;
   }
   get terminalIntent(): HandoffTerminal | undefined { return this.terminal && structuredClone(this.terminal); }
   get roundState(): HandoffRoundState {
@@ -170,7 +180,8 @@ export class ToolBatchHandoff {
     this.assertActive();
     if (this.batch) throw new Error("Cannot finish the task with a pending handoff batch");
     if (typeof answer !== "string" || !answer.trim()) throw chatGptResponseFailure("chatgpt_empty_response");
-    if (answer.length > 5_000_000) throw chatGptResponseFailure("chatgpt_response_too_large");
+    // Complete final prose has no business length ceiling here. Transport/resource admission
+    // belongs to the owning layers; never truncate the answer while sealing this round.
     validateDeclaredToolCallBatch(this.tools, this.policy, []);
     if (this.terminal && (this.terminal.kind !== "final" || this.terminal.answer !== answer)) throw new Error("Conflicting final answer");
     this.terminal = { kind: "final", answer };

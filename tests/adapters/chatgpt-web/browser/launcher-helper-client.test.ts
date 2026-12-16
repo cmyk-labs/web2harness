@@ -224,7 +224,8 @@ test("daemon streams browser lifecycle through the real helper process", async (
       modelId: "gpt-6-sol", capabilities: { localToolsEnabled: false, solAvailable: true, extraHighAvailable: false, proAvailable: false },
       prepare: async () => ({ text: "inspect", images: [], release() {} }), onTextDelta() {} }),
     { name: "ChatGptWebAdapterError", code: "chatgpt_preparation_unsubmitted", status: 502, retryable: false });
-    for (const code of ["chatgpt_empty_response", "chatgpt_assistant_turn_missing", "chatgpt_dom_unresponsive", "chatgpt_response_timeout"] as const) {
+    for (const code of ["chatgpt_empty_response", "chatgpt_assistant_turn_missing", "chatgpt_dom_unresponsive", "chatgpt_response_timeout",
+      "chatgpt_request_network_failed", "chatgpt_completion_unconfirmed", "launcher_cdp_endpoint_unavailable", "launcher_cdp_attach_failed"] as const) {
       await rejects(client.run({
         traceId: code, modelId: "gpt-5.6-sol", reasoning: "high",
         capabilities: { localToolsEnabled: false, solAvailable: true, extraHighAvailable: false, proAvailable: false },

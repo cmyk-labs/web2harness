@@ -131,7 +131,8 @@ function currentToolResults(
 }
 
 export const COMPACTION_GENERATION_TIMEOUT_MS = 15 * 60_000;
-export const COMPACTION_SETTLEMENT_TIMEOUT_MS = 120_000;
+// Outlasts the answer extraction allowance, so a failed extraction reports its own cause.
+export const COMPACTION_SETTLEMENT_TIMEOUT_MS = 180_000;
 export const COMPACTION_OWNER_RELEASE_TIMEOUT_MS = 120_000;
 
 /** Queue and preparation own their budgets; generation starts only at submission. */
@@ -146,7 +147,7 @@ export class CompactionStageTimers {
   }
 
   startGeneration(): void {
-    if (this.stage === "generation" || this.stage === "settlement") return;
+    if (this.stage === "generation") return;
     this.arm("generation", COMPACTION_GENERATION_TIMEOUT_MS);
   }
 
@@ -417,9 +418,22 @@ export async function requestRetainedCompactionHandoff(
     // action. End our owned turn explicitly and wait for the launcher/helper cleanup handshake.
     browserAbort.abort(new ChatGptCompactionHandoffAccepted());
     await withCompactionAbort(
-      browser.then(() => undefined, () => undefined),
+      browser.then(() => undefined, error => {
+        // The owner intentionally ends a tool-only response after its exact handoff.
+        // A real browser failure (including an incomplete response) still invalidates it.
+        const accepted = browserAbort.signal.reason;
+        // Helper IPC serializes the worker's accepted DOMException as a structured 499,
+        // then reconstructs ChatGptWebAdapterError. Do not accept unrelated cancellations.
+        const acknowledged = error instanceof DOMException && error.name === "AbortError"
+          || error instanceof ChatGptWebAdapterError && error.name === "AbortError"
+            && error.status === 499 && error.errorType === "client_closed_request"
+            && error.code === "client_cancelled" && error.retryable === false
+            && error.message === accepted?.message;
+        if (!(accepted instanceof ChatGptCompactionHandoffAccepted && acknowledged)) throw error;
+      }),
       operationSignal,
     );
+    operationSignal.throwIfAborted();
     return summary;
   } finally {
     stages.startSettlement();
@@ -440,7 +454,7 @@ export async function requestRetainedCompactionHandoff(
 }
 
 interface CachedCompactionRun {
-  createdAt: number;
+  updatedAt: number;
   ownerKey: string;
   traceIds: ReadonlySet<string>;
   nativeThreadId?: string;
@@ -508,12 +522,12 @@ function pruneStructuredCompactionRuns(): void {
   const now = Date.now();
   const cutoff = now - STRUCTURED_COMPACTION_RUN_TTL_MS;
   for (const [candidate, run] of structuredCompactionRuns) {
-    if (!run.active && run.createdAt < cutoff) structuredCompactionRuns.delete(candidate);
+    if (!run.active && run.updatedAt < cutoff) structuredCompactionRuns.delete(candidate);
   }
   pruneStructuredCompactionInterruptions(now);
 }
 
-/** Return the canonical result of an exact compact request, even after its source was retired. */
+/** Replay the exact request's success or failure without sending its source history again. */
 export function existingStructuredCompactionRun(key: string): Promise<string> | undefined {
   pruneStructuredCompactionRuns();
   return structuredCompactionRuns.get(key)?.promise;
@@ -535,20 +549,26 @@ export function runStructuredCompactionOnce(
   const promise = Promise.resolve().then(async () => {
     if (previousOwner) await withCompactionOwnerRelease(signal => withCompactionAbort(previousOwner, signal), abort.signal);
     if (abort.signal.aborted) throw abortReason(abort.signal);
-    return start(abort.signal, settlement => { physicalSettlements.push(settlement.catch(() => {})); });
+    const summary = await start(abort.signal, settlement => { physicalSettlements.push(settlement.catch(() => {})); });
+    // A source may settle successfully while cancellation is already retiring its owner.
+    // The interrupted transaction cannot publish that late summary as replacement history.
+    if (abort.signal.aborted) throw abortReason(abort.signal);
+    return summary;
   });
   // Return a deadline failure promptly, while its physical browser owner still blocks retries
   // and cancel-all completion. A cancelled queued run must also retain its predecessor's gate.
-  const ownerSettlement = promise.then(() => false, () => true).then(async failed => {
+  const ownerSettlement = promise.then(() => undefined, () => undefined).then(async () => {
     await Promise.allSettled(physicalSettlements);
     run.active = false;
+    // Queue, generation and physical cleanup do not consume the terminal receipt lifetime.
+    // Retain failures as well as successes: only a different native request may start again.
+    run.updatedAt = Date.now();
     if (structuredCompactionOwners.get(owner.ownerKey) === ownerSettlement) {
       structuredCompactionOwners.delete(owner.ownerKey);
     }
-    if (failed && structuredCompactionRuns.get(key) === run) structuredCompactionRuns.delete(key);
   });
   const run: CachedCompactionRun = {
-    createdAt: Date.now(),
+    updatedAt: Date.now(),
     ownerKey: owner.ownerKey,
     traceIds: new Set(owner.traceIds),
     ...(owner.nativeThreadId ? { nativeThreadId: owner.nativeThreadId } : {}),
@@ -572,6 +592,11 @@ function beginCancelStructuredCompactionRuns(
     if (!run.abort.signal.aborted) run.abort.abort(reason);
   }
   return { cancelled: runs.length, settlement: Promise.allSettled(runs.map(run => run.settlement)).then(() => undefined) };
+}
+
+export function hasStructuredCompactionNativeTurn(threadId: string, turnId: string): boolean {
+  return [...structuredCompactionRuns.values()].some(run => run.active
+    && run.nativeThreadId === threadId && run.nativeTurnId === turnId);
 }
 
 /** Begin cancelling the structured compaction owned by one exact native Codex turn. */

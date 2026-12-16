@@ -7,13 +7,14 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { notifyLauncherTurn, readLauncherBrowserHostDescriptor } from "../../../browser/launcher-client";
-import { ChatGptCompactionHandoffAccepted, ChatGptWebAdapterError } from "../adapter-error";
+import { ChatGptCompactionHandoffAccepted, ChatGptIncompleteResponse, ChatGptWebAdapterError } from "../adapter-error";
 import { diagnosticError, diagnosticEvent } from "../../../diagnostics";
 import { attachInterruption, correlationContext, observeInterruption, parseInterruption, readInterruption } from "../../../interruption-diagnostics";
-import type { BrowserHelperError } from "./browser-helper-error";
+import type { BrowserHelperError, BrowserHelperIncomplete } from "./browser-helper-error";
 import { validMcpRemoteFailure } from "../../../../launcher/shared/mcp-remote-error.cjs";
 import type { CompiledChatGptWebPrompt } from "../prompt/compile";
 import type { BrowserTurn, ResolvedBrowserConfig } from "./browser-worker";
+import { TEXT_CONTINUATION_FEATURE, isTextContinuationReservation, isTextContinuationReservationId } from "../tools/completion-fence";
 import {
   parseChatGptLunaCheckpoint,
   type ChatGptLunaCheckpoint,
@@ -36,14 +37,18 @@ type HelperMessage =
   | { type: "event"; id: string; event: "heartbeat" | "send_activated" | "submitted" | "response_completed" | "reasoning" | "commentary" | "text"; text?: string; continuation?: boolean }
   | { type: "event"; id: string; event: "tool_batch_observed"; revision: number }
   | { type: "event"; id: string; event: "completion_fence_begin"; requestId: number }
-  | { type: "event"; id: string; event: "completion_fence_commit"; requestId: number; revision: number; browserReply?: string }
+  | { type: "event"; id: string; event: "text_continuation_reserve"; requestId: number; expectedRevision: number; attempt: number }
+  | { type: "event"; id: string; event: "completion_fence_commit"; requestId: number; revision: number; browserReply?: string; reservationId?: string }
   | { type: "event"; id: string; event: "prepared_selected"; reused: boolean }
   | { type: "event"; id: string; event: "luna_checkpoint"; checkpoint: ChatGptLunaCheckpoint; answerHash: string }
   | { type: "result"; id: string; text: string }
+  | BrowserHelperIncomplete
   | BrowserHelperError;
 
 function parseHelperMessage(line: string): HelperMessage {
-  const value = JSON.parse(line) as unknown;
+  let value: unknown;
+  try { value = JSON.parse(line); }
+  catch { throw new Error("Launcher browser helper message is not valid JSON"); }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Launcher browser helper message is not an object");
   }
@@ -74,8 +79,11 @@ function parseHelperMessage(line: string): HelperMessage {
       return { type: "event", id: message.id, event, requestId: message.requestId as number };
     }
     if (event === "completion_fence_commit") {
-      if (message.browserReply !== undefined && (typeof message.browserReply !== "string" || message.browserReply.length > 5_000_000)) {
+      if (message.browserReply !== undefined && typeof message.browserReply !== "string") {
         throw new Error("Launcher browser helper observed reply is invalid");
+      }
+      if (message.reservationId !== undefined && !isTextContinuationReservationId(message.reservationId)) {
+        throw new Error("Launcher browser helper text continuation reservation id is invalid");
       }
       if (!Number.isSafeInteger(message.requestId) || (message.requestId as number) <= 0
         || !Number.isSafeInteger(message.revision) || (message.revision as number) < 0) {
@@ -88,7 +96,18 @@ function parseHelperMessage(line: string): HelperMessage {
         requestId: message.requestId as number,
         revision: message.revision as number,
         ...(message.browserReply !== undefined ? { browserReply: message.browserReply as string } : {}),
+        ...(message.reservationId !== undefined ? { reservationId: message.reservationId as string } : {}),
       };
+    }
+    if (event === "text_continuation_reserve") {
+      if (Object.keys(message).some(key => !["type", "id", "event", "requestId", "expectedRevision", "attempt"].includes(key))
+        || !Number.isSafeInteger(message.requestId) || (message.requestId as number) <= 0
+        || !Number.isSafeInteger(message.expectedRevision) || (message.expectedRevision as number) < 0
+        || !Number.isSafeInteger(message.attempt) || (message.attempt as number) < 1) {
+        throw new Error("Launcher browser helper text continuation request is invalid");
+      }
+      return { type: "event", id: message.id, event, requestId: message.requestId as number,
+        expectedRevision: message.expectedRevision as number, attempt: message.attempt as number };
     }
     if (event === "luna_checkpoint") {
       if (typeof message.answerHash !== "string" || !/^[a-f0-9]{64}$/.test(message.answerHash)) {
@@ -133,6 +152,20 @@ function parseHelperMessage(line: string): HelperMessage {
       throw new Error("Launcher browser helper result text is invalid");
     }
     return { type: "result", id: message.id, text };
+  }
+  if (message.type === "incomplete") {
+    if (Object.keys(message).some(key => !["type", "id", "text", "reason", "continuationCount", "message"].includes(key))
+      || typeof message.text !== "string"
+      || (message.reason !== "max_output_tokens" && message.reason !== "continuation_failed")
+      || !Number.isInteger(message.continuationCount)
+      || (message.continuationCount as number) < 0 || (message.continuationCount as number) > 2
+      || typeof message.message !== "string" || !message.message) {
+      throw new Error("Launcher browser helper incomplete payload is invalid");
+    }
+    return {
+      type: "incomplete", id: message.id, text: message.text, reason: message.reason,
+      continuationCount: message.continuationCount as number, message: message.message,
+    };
   }
   if (message.type === "error") {
     const errorMessage = message.message;
@@ -183,6 +216,7 @@ function parseHelperMessage(line: string): HelperMessage {
 
 export class LauncherBrowserHelperClient {
   private child?: ChildProcessWithoutNullStreams;
+  private childDrain?: Promise<void>;
   private ready?: Promise<void>;
   private readyResolve?: () => void;
   private readyReject?: (error: Error) => void;
@@ -249,6 +283,14 @@ export class LauncherBrowserHelperClient {
               );
               return;
             }
+            if (this.child && (this.child.exitCode != null || this.child.signalCode != null)) {
+              // The process is gone but its final frame may still be draining. A user abort is
+              // immediate; deliberate compaction retirement must preserve that real outcome.
+              if (!(turn.abortSignal?.reason instanceof ChatGptCompactionHandoffAccepted)) {
+                this.finishWithError(turn.traceId, new DOMException("ChatGPT web turn aborted", "AbortError"));
+              }
+              return;
+            }
             void this.send({
               type: "abort",
               id: turn.traceId,
@@ -299,6 +341,7 @@ export class LauncherBrowserHelperClient {
             ...(turn.modelFamily ? { modelFamily: turn.modelFamily } : {}),
             capabilities: turn.capabilities,
             ...(turn.nativeToolDefinitions ? { nativeToolDefinitions: turn.nativeToolDefinitions } : {}),
+            ...(turn.replyConfirmation ? { replyConfirmation: turn.replyConfirmation } : {}),
             ...(turn.nativeConnector ? { nativeConnector: true } : {}),
             ...(turn.prepareResume ? { resumeAvailable: true } : {}),
             ...(turn.retainConversation ? { retainConversation: true } : {}),
@@ -308,6 +351,8 @@ export class LauncherBrowserHelperClient {
             ...(turn.compaction ? { compaction: true } : {}),
             ...(turn.captureLunaCheckpoint ? { captureLunaCheckpoint: true } : {}),
             ...(turn.externalProgress ? { externalProgress: true } : {}),
+            ...(turn.completionFence?.reserveTextContinuation && this.helperFeatures.has(TEXT_CONTINUATION_FEATURE)
+              ? { textContinuation: true } : {}),
           },
         })
           // Only mirror once the run frame is on the wire, so the helper never sees progress for a
@@ -322,6 +367,7 @@ export class LauncherBrowserHelperClient {
   async close(): Promise<void> {
     const child = this.child;
     this.child = undefined;
+    this.childDrain = undefined;
     this.ready = undefined;
     this.readyResolve = undefined;
     this.readyReject = undefined;
@@ -337,6 +383,7 @@ export class LauncherBrowserHelperClient {
   }
 
   private async ensureChild(): Promise<void> {
+    if (this.child && (this.child.exitCode !== null || this.child.signalCode !== null)) await this.childDrain;
     if (this.child
       && !this.child.killed
       && this.child.exitCode === null
@@ -359,6 +406,8 @@ export class LauncherBrowserHelperClient {
       },
     );
     this.child = child;
+    let drained!: () => void;
+    this.childDrain = new Promise<void>(resolve => { drained = resolve; });
     this.ready = new Promise<void>((resolveReady, rejectReady) => {
       this.readyResolve = resolveReady;
       this.readyReject = rejectReady;
@@ -390,9 +439,29 @@ export class LauncherBrowserHelperClient {
       observeInterruption(failure, "helper_input_failure", { helperPid: child.pid, error: diagnosticError(error) });
       failChild(failure);
     });
+    let exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
+    let exitSettled = false;
+    const finishExit = (error: Error): void => {
+      if (exitSettled) return;
+      exitSettled = true;
+      if (exitDrainTimer) clearTimeout(exitDrainTimer);
+      this.handleExit(child, error);
+      drained();
+    };
     child.once("exit", (code, signal) => {
       diagnosticEvent("info", "browser.helper_process_exit", { helperPid: child.pid, exitCode: code, signal, owned: this.child === child });
-      this.handleExit(child, new Error(`Launcher browser helper exited ${signal ? `from signal ${signal}` : `with status ${code ?? 1}`}`));
+      // Node emits exit before stdout has necessarily delivered its last complete line.
+      // Keep ownership until close; inherited/stuck pipes cannot hold requests indefinitely.
+      exitDrainTimer = setTimeout(() => {
+        finishExit(new Error("Launcher browser helper exited before its output drained (stdio drain timeout)"));
+        output.close();
+        errors.close();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, 5_000);
+    });
+    child.once("close", (code, signal) => {
+      finishExit(new Error(`Launcher browser helper exited ${signal ? `from signal ${signal}` : `with status ${code ?? 1}`}`));
     });
     const timer = setTimeout(() => {
       if (this.child === child) this.readyReject?.(new Error("Launcher browser helper did not become ready"));
@@ -483,6 +552,20 @@ export class LauncherBrowserHelperClient {
           pending,
         ));
       }
+      else if (message.event === "text_continuation_reserve") {
+        const fence = pending.turn.completionFence;
+        void Promise.resolve().then(() => {
+          if (this.pending.get(message.id) !== pending || pending.localFailure || pending.turn.abortSignal?.aborted) return;
+          return this.helperFeatures.has(TEXT_CONTINUATION_FEATURE) && fence?.reserveTextContinuation
+            ? fence.reserveTextContinuation(message.expectedRevision, message.attempt)
+            : { state: "denied", reason: "unsupported" } as const;
+        }).then(result => {
+          if (this.pending.get(message.id) !== pending || pending.localFailure || pending.turn.abortSignal?.aborted) return;
+          if (!isTextContinuationReservation(result)) throw new Error("Invalid daemon text continuation reservation");
+          return this.send({ type: "text_continuation_reserve_ack", id: message.id, requestId: message.requestId, result });
+        }).catch(error => this.abortWithLocalFailure(message.id,
+          error instanceof Error ? error : new Error(String(error)), pending));
+      }
       else if (message.event === "completion_fence_commit") {
         const fence = pending.turn.completionFence;
         if (!fence) {
@@ -493,7 +576,7 @@ export class LauncherBrowserHelperClient {
           );
           return;
         }
-        void fence.commit(message.revision, message.browserReply).then(result => {
+        void fence.commit(message.revision, message.browserReply, message.reservationId).then(result => {
           if (this.pending.get(message.id) !== pending || pending.localFailure || pending.turn.abortSignal?.aborted) return;
           return this.send({
             type: "completion_fence_commit_ack",
@@ -588,13 +671,38 @@ export class LauncherBrowserHelperClient {
       this.finish(message.id);
       if (pending.localFailure) pending.reject(pending.localFailure);
       else pending.resolve(message.text);
+    } else if (message.type === "incomplete") {
+      const incomplete = new ChatGptIncompleteResponse(
+        message.text, message.reason, message.continuationCount, pending.turn.uiLanguage,
+      );
+      incomplete.message = message.message;
+      const signal = pending.turn.abortSignal;
+      // Accepted compaction retires observation deliberately; it must not turn a real
+      // incomplete result into a successful handoff acknowledgement. User cancellation wins.
+      const cancelledBySignal = signal?.aborted === true && !(signal.reason instanceof ChatGptCompactionHandoffAccepted);
+      const error = pending.localFailure ?? (cancelledBySignal
+        ? new DOMException("ChatGPT web turn aborted", "AbortError") : incomplete);
+      if (cancelledBySignal) attachInterruption(error,
+        readInterruption(pending) ?? readInterruption(signal) ?? readInterruption(signal.reason));
+      diagnosticEvent("warning", "browser.helper_incomplete_received", {
+        ...pending.context, helperRequestId: message.id, traceId: pending.turn.traceId,
+        reason: message.reason, continuationCount: message.continuationCount,
+        signalAborted: signal?.aborted === true, localFailure: !!pending.localFailure,
+      });
+      // Like result/error, this frame is emitted only after the helper worker has settled.
+      this.finish(message.id);
+      pending.reject(error);
     } else if (message.type === "error") {
-      const error = message.status !== undefined
+      // Legacy AbortError frames have no status fields. During deliberate compaction retirement,
+      // preserve their exact message in a structured cancellation so the owner can distinguish
+      // its acknowledgement from an unrelated failure (a generic DOMException cannot do that).
+      const compactionRetirement = pending.turn.abortSignal?.reason instanceof ChatGptCompactionHandoffAccepted;
+      const error = message.status !== undefined || (compactionRetirement && message.name === "AbortError")
         ? new ChatGptWebAdapterError(message.message, {
-          status: message.status,
-          errorType: message.errorType!,
-          code: message.code!,
-          retryable: message.retryable!,
+          status: message.status ?? 499,
+          errorType: message.errorType ?? "client_closed_request",
+          code: message.code ?? "client_cancelled",
+          retryable: message.retryable ?? false,
           mcpRemote: message.mcpRemote,
         })
         : message.name === "AbortError"
@@ -700,6 +808,7 @@ export class LauncherBrowserHelperClient {
     this.readyResolve = undefined;
     this.ready = undefined;
     this.child = undefined;
+    this.childDrain = undefined;
     for (const id of [...this.pending.keys()]) {
       const pending = this.pending.get(id);
       if (!pending) continue;

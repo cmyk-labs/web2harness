@@ -20,6 +20,7 @@ import { StandaloneRequestQueue, inspectStandaloneRequestQueue } from "../../../
 import { DEFAULT_RUNTIME_PARAMETERS } from "../../../../launcher/shared/runtime-parameters.cjs";
 import { withQueuedRequest } from "../../../../src/browser/request-queue-client";
 import { bridgeToResponsesSSE } from "../../../../src/responses/stream";
+import { parseRequest } from "../../../../src/responses/parser";
 import { toolIdentityKey, type AdapterEvent, type CodexParsedRequest, type CodexProviderConfig, type CodexTool } from "../../../../src/types";
 
 const tempRoot = join(tmpdir(), `web2harness-native-tools-${process.pid}-${Date.now()}`);
@@ -468,7 +469,10 @@ describe("native-tools adapter emission", () => {
         ["validating", "started"], ["validating", "failed"],
       ]);
       expect(records.at(-1)?.detail.failure).toMatchObject({ category: "native_tool_contract", issueCount: 1,
-        issues: [{ category: "tool_name", callIndex: 0 }] });
+        issues: [{ category: "tool_name", callIndex: 0, identity: {
+          declaredToolCount: tools.length, namespaceSupplied: false, exactNameMatches: 0, joinedNameMatches: 0,
+          execGatewayAvailable: false, toolSearchAvailable: false,
+        } }] });
       expect(records.at(-1)?.detail.contract).toMatchObject({ version: "native_tool_calls_v1", sourceId: expect.stringMatching(/^[a-f0-9]{64}$/) });
       expect(JSON.stringify(records)).not.toContain("PRIVATE");
     } finally { log.mockRestore(); }
@@ -557,6 +561,34 @@ describe("native-tools adapter emission", () => {
     } finally { await queue.close(); }
   });
 
+  test("Code Mode correction relays one unchanged custom program and preserves its call ID on reconnect", async () => {
+    const provider = nativeProvider(), turnId = `code_mode_correction_${Date.now()}`;
+    const configure = (request: CodexParsedRequest) => {
+      request.context.tools = [{ name: "exec", namespace: "functions", freeform: true,
+        description: "Use ALL_TOOLS to discover nested exports and their schemas.",
+        parameters: { type: "object", properties: { input: { type: "string" } }, required: ["input"], additionalProperties: false } }];
+    };
+    // Synthetic rejected names: A06's original invalid names were not retained.
+    const broken = '```codex_tool_calls\n' + JSON.stringify({ calls: Array.from({ length: 3 }, (_, i) => ({
+      name: "fixture__delegate", arguments: { message: `Task ${i}` },
+    })) }) + '\n```';
+    const first = await withFakeWorker(provider, [broken], turnId, undefined, configure);
+    expect(first.events.find(event => event.type === "error")).toMatchObject({ code: "native_tool_call_invalid", retryable: true });
+    expect(first.events.some(event => event.type === "tool_call_start")).toBe(false);
+    const input = 'const results = await Promise.all([0, 1, 2].map(i => tools.fixture__delegate({message: `Task ${i}`})));\nresults.forEach(text);';
+    const corrected = '```codex_tool_calls\n' + JSON.stringify({ calls: [{ type: "custom_tool_call", namespace: "functions", name: "exec", input }] }) + '\n```';
+    const retry = await withFakeWorker(provider, [corrected], turnId, undefined, configure);
+    expect(retry.prompts[0]).toContain("Declared Code Mode gateways:");
+    expect(retry.events.some(event => event.type === "error")).toBe(false);
+    expect(retry.events.filter(event => event.type === "tool_call_start")).toEqual([
+      expect.objectContaining({ name: toolIdentityKey("functions", "exec") }),
+    ]);
+    expect(retry.events.filter(event => event.type === "tool_call_delta")).toEqual([{ type: "tool_call_delta", arguments: JSON.stringify({ input }) }]);
+    const replay = await withFakeWorker(provider, ["must not resend"], turnId, undefined, configure);
+    expect(replay.prompts).toEqual([]);
+    expect(replay.events.filter(event => event.type !== "heartbeat")).toEqual(retry.events.filter(event => event.type !== "heartbeat"));
+  });
+
   test("real worker outer admission binds native delivery before crossing the helper boundary", async () => {
     const profile = join(tempRoot, "helper-boundary-queue.json");
     writeFileSync(profile, "{}");
@@ -618,6 +650,32 @@ describe("native-tools adapter emission", () => {
       expect(exhausted.prompts).toHaveLength(0);
       expect(exhausted.events.find(e => e.type === "error")).toMatchObject({ code: "native_tool_call_invalid", retryable: false });
     } finally { await queue.close(); }
+  });
+
+  test("a new decision may repeat a completed call, while its exact reconnect reuses the new ID", async () => {
+    const provider = nativeProvider(), turnId = `repeat_read_${Date.now()}`;
+    const call = { type: "function_call", name: "exec_command", arguments: { cmd: "echo ok" } };
+    const block = "```codex_tool_calls\n" + JSON.stringify({ calls: [call] }) + "\n```";
+    const run = (priorId?: string) => withFakeWorker(provider, [block], turnId, undefined, request => {
+      const body = request._rawBody as { input: unknown[] };
+      if (priorId) body.input.push(
+        { ...call, arguments: JSON.stringify(call.arguments), call_id: priorId },
+        { type: "function_call_output", call_id: priorId, output: "ok" },
+      );
+      Object.assign(request, parseRequest({ ...body, model: CHATGPT_WEB_MODEL_ID, tools: [{ type: "function", ...tools[0] }] }));
+    });
+    const first = await run();
+    const priorId = first.events.find(event => event.type === "tool_call_start")?.id;
+    expect(priorId).toBeTruthy();
+    const second = await run(priorId);
+    expect(second.prompts).toHaveLength(1);
+    expect(second.prompts[0]).toContain(priorId!);
+    const newId = second.events.find(event => event.type === "tool_call_start")?.id;
+    expect(newId).toBeTruthy();
+    expect(newId).not.toBe(priorId);
+    const retry = await run(priorId);
+    expect(retry.prompts).toHaveLength(0);
+    expect(retry.events.find(event => event.type === "tool_call_start")?.id).toBe(newId);
   });
 
   test("a tool-result round starts a new browser turn instead of replaying round 1", async () => {

@@ -13,6 +13,7 @@ import { HandoffDeliveryJournal } from "../../../../src/adapters/chatgpt-web/too
 import { createHandoffMcpServer } from "../../../../src/adapters/chatgpt-web/tools/mcp-handoff-server";
 import { RequestScheduler, DEFAULT_REQUEST_SCHEDULING } from "../../../../launcher/shared/request-scheduler.cjs";
 import { buildResponseJSON } from "../../../../src/responses/json";
+import { HANDOFF_V1, HANDOFF_V2 } from "../../../../launcher/shared/handoff-protocol.cjs";
 
 const tools: CodexTool[] = [
   { name: "wait_agent", namespace: "functions", description: "Wait for child agents under Codex ownership", parameters: {
@@ -32,6 +33,61 @@ function fixture() {
 }
 const environment = (root: string) => ({ cwd: root, roots: [root], writableRoots: [],
   sandboxPolicy: { type: "readOnly" as const, networkAccess: false }, tools });
+
+function completeLongAnswer(length: number): string {
+  const prefix = "  完整回答🙂\r\n```text\r\n", suffix = "\r\n```\n结束：\\literal\t  ";
+  const unit = "汉字🙂\r\n", remaining = length - prefix.length - suffix.length;
+  return prefix + unit.repeat(Math.floor(remaining / unit.length)) + "x".repeat(remaining % unit.length) + suffix;
+}
+
+for (const length of [4_999_999, 5_000_000, 5_000_001]) test(`complete final preserves ${length} code units across the former prose limit and identical retries`, () => {
+  const answer = completeLongAnswer(length);
+  expect(answer.length).toBe(length);
+  for (const protocol of [HANDOFF_V1, HANDOFF_V2]) {
+    const round = new ToolBatchHandoff(tools, {}, true, { protocol });
+    const roundId = round.roundId;
+    const first = round.finish(answer);
+    expect(first.kind).toBe("final");
+    if (first.kind !== "final") throw new Error("Expected a final reply");
+    expect(first.answer).toBe(answer);
+    expect(Buffer.from(first.answer).equals(Buffer.from(answer))).toBe(true);
+    first.answer = "caller mutation";
+    expect(round.finish(answer)).toEqual({ kind: "final", answer });
+    expect(round.terminalIntent).toEqual({ kind: "final", answer });
+    expect(round.roundState).toEqual({ round_id: roundId, round_state: "finished", sealed: true, next_action: "end_web_response" });
+    expect(round.canAcceptBrowserReply).toBe(false);
+    expect(() => round.finish(answer.slice(0, -1) + "!")).toThrow("Conflicting final answer");
+    expect(() => round.submit(protocol === HANDOFF_V1 ? "late" : undefined, [call])).toThrow("already sealed");
+    round.confirmPhysicalSettlement();
+    expect(round.finish(answer)).toEqual({ kind: "final", answer });
+  }
+});
+
+test("a long final cannot bypass pending tools, their receipt, tool_choice or cancellation", () => {
+  const answer = completeLongAnswer(5_000_001);
+  for (const protocol of [HANDOFF_V1, HANDOFF_V2]) {
+    const round = new ToolBatchHandoff(tools, {}, true, { protocol });
+    const id = protocol === HANDOFF_V1 ? "pending" : undefined;
+    const receipt = round.submit(id, [call]);
+    expect(() => round.finish(answer)).toThrow("pending handoff batch");
+    expect(round.terminalIntent).toBeUndefined();
+    expect(round.submit(id, [call])).toEqual(receipt);
+    round.seal(receipt.batch_id);
+    expect(() => round.finish(answer)).toThrow("pending handoff batch");
+    expect(round.terminalIntent).toEqual({ kind: "tools", batchId: receipt.batch_id });
+    round.confirmPhysicalSettlement();
+    let writes = 0;
+    const delivered = round.takeForDelivery(() => { writes++; });
+    expect(delivered[0]).toMatchObject({ callId: receipt.call_ids[0], arguments: call.arguments });
+    expect(round.takeForDelivery(() => { writes++; })).toEqual(delivered);
+    expect(writes).toBe(1);
+    expect(() => round.finish(answer)).toThrow("pending handoff batch");
+    round.cancel();
+    expect(() => round.finish(answer)).toThrow("cancelled");
+    expect(() => new ToolBatchHandoff(tools, { toolChoice: "required" }, false, { protocol }).finish(answer)).toThrow("requires a tool call");
+    expect(() => new ToolBatchHandoff(tools, {}, false, { protocol }).finish(" \r\n\t")).toThrow();
+  }
+});
 
 test("a receipt, yield, and physical settlement are distinct; failed persistence blocks delivery", () => {
   const round = new ToolBatchHandoff(tools);

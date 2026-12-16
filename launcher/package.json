@@ -1,6 +1,6 @@
 {
   "name": "web2harness-launcher",
-  "version": "2.5.7",
+  "version": "2.6.0",
   "private": true,
   "description": "Desktop control center for Web2Harness",
   "author": "cmyk-labs",
@@ -49,13 +49,19 @@
     "electron-builder": "26.15.3",
     "typescript": "^5.9.3",
     "undici": "7.30.1",
-    "vite": "6.4.4"
+    "vite": "6.4.5"
   },
   "overrides": {
+    "@electron/asar": "4.3.4",
     "@electron/get": "5.1.0",
     "@xmldom/xmldom": "0.8.15",
+    "cross-spawn": "7.1.2",
     "fast-uri": "3.1.9",
-    "source-map-js": "1.2.2"
+    "glob": "14.0.9",
+    "minimatch@>=7.0.0 <11.0.1": "11.0.13",
+    "semver@>=7.0.0 <7.8.6": "7.8.6",
+    "source-map-js": "1.2.2",
+    "tar": "8.1.8"
   },
   "build": {
     "appId": "dev.web2harness.launcher",
@@ -131,6 +137,7 @@
     }
   },
   "patchedDependencies": {
-    "app-builder-lib@26.15.3": "patches/app-builder-lib@26.15.3.patch"
+    "app-builder-lib@26.15.3": "patches/app-builder-lib@26.15.3.patch",
+    "rimraf@2.6.3": "patches/rimraf@2.6.3.patch"
   }
 }

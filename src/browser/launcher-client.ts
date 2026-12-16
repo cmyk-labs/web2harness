@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { expandUserPath } from "../config";
+import { LauncherCdpConnectionError } from "./launcher-cdp-error";
 import { processRunning } from "../runtime/process";
 import { diagnosticError, diagnosticEvent } from "../diagnostics";
 import { validateRuntimeParameters, type RuntimeParameters } from "../../launcher/shared/runtime-parameters.cjs";
@@ -194,7 +195,7 @@ async function assertCdpReady(descriptor: LauncherBrowserHostDescriptor, timeout
     }
   } catch (error) {
     if (abortSignal?.aborted) throw new DOMException("Launcher browser connection aborted", "AbortError");
-    throw new Error(`Launcher browser CDP endpoint is not ready: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    throw new LauncherCdpConnectionError("launcher_cdp_endpoint_unavailable", error);
   } finally {
     clearTimeout(timer);
     abortSignal?.removeEventListener("abort", onAbort);
@@ -259,6 +260,9 @@ export async function selectLauncherPage(
   const targetId = descriptor.surfaceTargets[surfaceId];
   if (!targetId) throw new Error("Launcher browser surface is no longer registered with its native target");
   const deadline = Date.now() + timeoutMs;
+  // Inspect peers concurrently within one selection budget, including detach. A session
+  // that arrives after its caller has left still owns a separate cleanup obligation.
+  const remaining = () => Math.max(1, Math.min(deadline - Date.now(), OPERATION_STAGE_TIMEOUTS.inspection));
   do {
     if (abortSignal?.aborted) {
       throw new DOMException("Launcher browser connection aborted", "AbortError");
@@ -268,17 +272,18 @@ export async function selectLauncherPage(
     // unrelated busy/paused renderer block acquisition of an already-responsive owned page.
     const inspected = await Promise.all(candidates.map(async candidate => {
       const session = await launcherNativeStage("CDP session creation", () => candidate.context.newCDPSession(candidate.page),
-        OPERATION_STAGE_TIMEOUTS.inspection, abortSignal,
+        remaining(), abortSignal,
         late => launcherNativeStage("late CDP detach", () => late.detach(), OPERATION_STAGE_TIMEOUTS.inspection)).catch(() => undefined);
       if (!session) return { ...candidate, targetId: undefined };
       try {
+        if (Date.now() >= deadline) return { ...candidate, targetId: undefined };
         const { targetInfo } = await launcherNativeStage("target inspection", () => session.send("Target.getTargetInfo"),
-          OPERATION_STAGE_TIMEOUTS.inspection, abortSignal);
+          remaining(), abortSignal);
         return { ...candidate, targetId: targetInfo.targetId };
       } catch {
         return { ...candidate, targetId: undefined };
       } finally {
-        await launcherNativeStage("CDP detach", () => session.detach(), OPERATION_STAGE_TIMEOUTS.inspection).catch(() => {});
+        await launcherNativeStage("CDP detach", () => session.detach(), remaining()).catch(() => {});
       }
     }));
     if (abortSignal?.aborted) throw new DOMException("Launcher browser connection aborted", "AbortError");
@@ -289,7 +294,8 @@ export async function selectLauncherPage(
     if (owned.length > 1) {
       throw new Error(`Launcher browser host exposed ${owned.length} surfaces with the same ownership id`);
     }
-    await new Promise(resolve => setTimeout(resolve, 100));
+    if (Date.now() >= deadline) break;
+    await new Promise(resolve => setTimeout(resolve, Math.min(100, remaining())));
   } while (Date.now() < deadline);
   throw new Error("Launcher browser host did not expose its owned browser surface");
 }
@@ -311,9 +317,10 @@ export async function connectLauncherBrowserHost(
       timeoutMs, abortSignal, late => launcherNativeStage("late browser cleanup", () => late.close(), OPERATION_STAGE_TIMEOUTS.cleanup));
   } catch (error) {
     if (abortSignal?.aborted) throw new DOMException("Launcher browser connection aborted", "AbortError");
-    throw new Error(`Could not connect Playwright to the launcher browser: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    throw new LauncherCdpConnectionError("launcher_cdp_attach_failed", error);
   }
-  const closeOnAbort = () => { void launcherNativeStage("browser cleanup", () => browser.close(), OPERATION_STAGE_TIMEOUTS.cleanup).catch(() => {}); };
+  let closing: Promise<void> | undefined;
+  const closeOnAbort = () => closing ??= launcherNativeStage("browser cleanup", () => browser.close(), OPERATION_STAGE_TIMEOUTS.cleanup).catch(() => {});
   abortSignal?.addEventListener("abort", closeOnAbort, { once: true });
   try {
     if (abortSignal?.aborted) {
@@ -328,7 +335,7 @@ export async function connectLauncherBrowserHost(
     );
     return { descriptor, browser, context, page };
   } catch (error) {
-    await launcherNativeStage("browser cleanup", () => browser.close(), OPERATION_STAGE_TIMEOUTS.cleanup).catch(() => {});
+    await closeOnAbort();
     throw error;
   } finally {
     abortSignal?.removeEventListener("abort", closeOnAbort);

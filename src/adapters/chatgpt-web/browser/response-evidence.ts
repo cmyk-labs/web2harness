@@ -1,6 +1,7 @@
 import type { ChatGptResponseBinding } from "./response-source";
 import { ChatGptDeltaCursor, isResponseMetadataRemoval, isValuelessResponseRemoval, isResponseStreamHandoff } from "./response-protocol";
 import { responseNotification } from "./response-notifications";
+import { responsePageToolFamily } from "./response-candidate-diagnostics";
 
 export interface ChatGptResponseEvidenceLimits { maxBytes?: number; maxEvents?: number }
 type ResponseEvidenceEvent = "message" | "delta_encoding" | "delta";
@@ -56,6 +57,7 @@ export class ChatGptResponseEvidence {
   #withheld = 0;
   #projected = 0;
   #framing = false;
+  #observationGap = false;
   #ended = false;
   #taken = false;
   #full = false;
@@ -123,9 +125,15 @@ export class ChatGptResponseEvidence {
   finish(discardedData = false): void { this.#ended = true; this.#framing ||= discardedData; }
   beginTransport(): void { this.#cursor.reset(); this.#ended = false; this.#framing = true; }
   framingFailure(): void { this.#framing = true; }
+  observationGap(): void {
+    // Keep visibility/alias tracking so a later hidden mutation still revokes prior bytes.
+    // The existing framing flag also makes older offline replay readers reject the gap.
+    this.#observationGap = true; this.#framing = true;
+  }
   summary() { return { events: this.#seen, retained: this.#records.length, retainedBytes: this.#bytes,
     projected: this.#projected, withheld: this.#withheld, dropped: this.#dropped,
     framingIncomplete: this.#framing, ended: this.#ended,
+    ...(this.#observationGap ? { observationGap: true } : {}),
     replayable: this.#ended && !this.#framing && !this.#withheld && !this.#dropped }; }
   take(binding: ChatGptResponseBinding): ChatGptResponseEvidenceArtifact | undefined {
     if (this.#taken) return;
@@ -197,7 +205,8 @@ export class ChatGptResponseEvidence {
       if (key === "id") out[key] = m.id;
       else if (key === "author") out[key] = { role: enumValue(v.author.role, ["user", "assistant", "system", "tool", "developer"]) };
       else if (key === "channel") out[key] = enumValue(value, [null, "final", "commentary", "analysis"]);
-      else if (key === "recipient") { if (value === "all") out[key] = value; } // Tool names need not be retained.
+      // A tool name is reduced to its allowlisted family, the same fact the audit already reports.
+      else if (key === "recipient") { if (value === "all") out[key] = value; else if (typeof value === "string") out[key] = responsePageToolFamily(value); }
       else if (key === "status") out[key] = enumValue(value, ["in_progress", "finished_successfully", "finished_partial"]);
       else if (key === "end_turn") out[key] = enumValue(value, [null, true, false]);
       else if (key === "metadata") out[key] = this.metadata(value, m, owners);

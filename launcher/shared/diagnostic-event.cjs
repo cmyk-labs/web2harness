@@ -1,6 +1,7 @@
 // Shared by the Bun runtime, browser helper and Electron. No credentials or payload bodies.
 const { randomUUID, createHash } = require("node:crypto");
 const PREFIX = "@web2harness/diagnostic ";
+const MAX_DIAGNOSTIC_LINE_CHARS = 262144;
 const processInstanceId = randomUUID();
 const errorReferences = new WeakMap();
 let sequence = 0;
@@ -8,12 +9,15 @@ const SECRET = /authorization|cookie|password|secret|token|credential|runtimekey
 const CONTENT = /^(prompt|response|content|html|dom|input|output|arguments|result|text|messages|command|patch|script|stdout|stderr|conversationTitles?|chatTitles?|sidebarRows|visibleRows)$/i;
 const MARKDOWN_TAGS = new Set("root inline ol:item ul:item address article aside blockquote div dl fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section table ul span code thead tbody tfoot tr th td dt dd math".split(" "));
 const QUEUE_ENUMS = {
+  standardTool: new Set(["exec_command", "write_stdin", "apply_patch", "read_file", "list_dir", "update_plan", "spawn_agent", "send_input", "wait", "close_agent", "tool_search", "exec", "parallel"]),
+  standardNamespace: new Set(["functions", "multi_tool_use"]),
   delivery: new Set(["append", "buffered"]),
   observedTag: MARKDOWN_TAGS,
   committedTag: MARKDOWN_TAGS,
   resourceKind: new Set(["document", "script", "stylesheet", "conversation", "other"]),
   networkFailure: new Set(["aborted", "network_changed", "connection", "timeout", "other"]),
   handoffScope: new Set(["top_level", "exec", "catalog", "invalid"]),
+  confirmationKind: new Set(["no_final", "no_tool_call", "no_summary"]),
   state: new Set(["queued", "preparing", "running", "waiting-user", "waiting-tools", "stopping", "succeeded", "failed", "cancelled", "timed-out", "ready", "already_committed", "awaiting_intent", "activity_in_flight", "open", "submitted", "finished"]),
   pausedReason: new Set(["user", "account_rate_limited", "browser_unavailable", "send_outcome_unknown"]),
   sendProgress: new Set(["preflight", "waiting_permit", "sending", "awaiting_ack", "reconciling", "confirmed", "not-sent", "unknown"]),
@@ -54,7 +58,7 @@ function safeDetail(value, depth = 0) {
         : ["groupId", "roundRef", "errorRef", "diagnosticRef"].includes(key) ? (/^diag-[a-f0-9]{24}$/.test(item) ? item : "[text removed]")
         : ["attemptId", "queueId", "websocketRequestId", "websocketConnectionId", "firstEventId", "parentEventId", "triggerEventId", "controlId", "nodeId", "itemId", "menuId"].includes(key) ? (/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(item) || key === "queueId" && /^[a-f0-9]{64}$/.test(item) ? item : "[text removed]")
         : key === "helperRequestId" ? (/^[A-Za-z0-9_-]{6,128}$/.test(item) ? item : "[text removed]")
-        : key === "sourceId" ? (/^[a-f0-9]{64}$/.test(item) ? item : "[text removed]")
+        : ["sourceId", "catalogFingerprint"].includes(key) ? (/^[a-f0-9]{64}$/.test(item) ? item : "[text removed]")
         : TEXT.has(key) ? cleanText(item) : "[text removed]")
       : safeDetail(item, depth + 1),
   ]));
@@ -73,15 +77,17 @@ function createDiagnosticRecord(level, event, detail = {}) {
     component: sourceFor({ event }), event, detail: safeDetail({ ...detail, processInstanceId, pid: process.pid, seq: ++sequence }) };
 }
 function parseDiagnosticLine(line) {
-  if (typeof line !== "string" || !line.startsWith(PREFIX) || line.length > 262144) return null;
+  if (typeof line !== "string" || !line.startsWith(PREFIX) || line.length > MAX_DIAGNOSTIC_LINE_CHARS) return null;
   try {
     const value = JSON.parse(line.slice(PREFIX.length));
     if (value.schemaVersion !== 2 || !["info", "warning", "error", "debug"].includes(value.level)
       || typeof value.event !== "string" || !/^[a-z][a-z0-9_.-]{0,120}$/.test(value.event)
       || typeof value.at !== "string" || !Number.isFinite(Date.parse(value.at))
       || typeof value.eventId !== "string" || !/^[a-f0-9-]{36}$/.test(value.eventId)) return null;
+    const detail = safeDetail(value.detail ?? {});
     return { schemaVersion: 2, eventId: value.eventId, at: value.at, level: value.level,
-      component: sourceFor(value), event: value.event, detail: safeDetail(value.detail ?? {}) };
+      component: sourceFor(value), event: value.event,
+      detail: detail && typeof detail === "object" && !Array.isArray(detail) ? detail : {} };
   } catch { return null; }
 }
 function diagnosticError(error) {
@@ -133,4 +139,4 @@ function diagnosticError(error) {
 }
 // Inputs must be opaque, high-entropy task/call IDs, never passwords or user content.
 function diagnosticReference(value) { return `diag-${createHash("sha256").update(String(value)).digest("hex").slice(0, 24)}`; }
-module.exports = { PREFIX, cleanText, safeDetail, sourceFor, createDiagnosticRecord, parseDiagnosticLine, diagnosticError, diagnosticReference };
+module.exports = { PREFIX, MAX_DIAGNOSTIC_LINE_CHARS, cleanText, safeDetail, sourceFor, createDiagnosticRecord, parseDiagnosticLine, diagnosticError, diagnosticReference };

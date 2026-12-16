@@ -14,6 +14,30 @@ const require = createRequire(import.meta.url);
 const { RequestQueue } = require("../../../../launcher/electron/runtime/request-queue.cjs");
 const { BrowserControlServer } = require("../../../../launcher/electron/control-server.cjs");
 
+test("a late delivery receipt belongs to the admission that started it", async () => {
+  const delivery = new NativeQueueDelivery();
+  const calls: Array<[string, number]> = [];
+  let settle!: () => void;
+  const pending = new Promise<void>(resolve => { settle = resolve; });
+  const transport = { async request<T>(_action: string, body: unknown): Promise<T> {
+    const { id, delivery } = body as { id: string; delivery: { sequence: number } };
+    calls.push([id, delivery.sequence]);
+    if (id === "old") await pending;
+    return {} as T;
+  } };
+  const ticket = { id: "old", secret: "fixture" };
+  delivery.bind(transport, ticket, "first");
+  ticket.id = "new";
+  const late = delivery.report("response_incomplete");
+  delivery.bind(transport, ticket, "resync");
+  await delivery.report("write_failed");
+  settle();
+  await late;
+  await delivery.report("response_written");
+  expect(calls).toEqual([["old", 1], ["new", 1], ["new", 2]]);
+  expect(delivery.context()).toEqual({ queueId: "new", attemptId: "resync" });
+});
+
 test.each(["reject", "stall"])("delivery metadata %s is bounded, private and never resends or rejects the committed reply", async outcome => {
   const records: DiagnosticRecord[] = [], actions: string[] = [];
   const log = spyOn(console, "error").mockImplementation((line: unknown) => {
@@ -112,18 +136,24 @@ test("send permit only waits for interval and in-progress denials", async () => 
 });
 
 test.each(["send_outcome_unknown", "browser_unavailable", "account_rate_limited"])(
-  "queued request reports %s without consuming a slot or waiting for its timeout", async reason => {
+  "queued request blocked by %s remains cancellable without consuming a slot", async reason => {
     await withQueueFixture(async queue => {
       queue.core.pause(reason);
       let executed = false;
       const traceId = `trace_blocked_${reason}`;
       const job = { id: createHash("sha256").update(traceId).digest("hex"), groupId: "fixture", model: "gpt-6", mode: "native-tools", bytes: 1 };
-      await expect(withQueuedRequest({ descriptorPath: queue, traceId, job,
+      const abort = new AbortController();
+      await expect(withQueuedRequest({ descriptorPath: queue, traceId, job, signal: abort.signal,
+        onQueued: () => {
+          expect(queue.snapshot()).toMatchObject({ active: 0, waiting: 1, pausedReason: reason });
+          expect(queue.query({ state: "queued" }).items[0]).toMatchObject({ reason: `queue_blocked_${reason}`, blockedBy: { reason } });
+          abort.abort();
+        },
         execute: async () => { executed = true; },
-      })).rejects.toMatchObject({ status: 503, code: `queue_blocked_${reason}`, retryable: false });
+      })).rejects.toMatchObject({ name: "AbortError" });
       expect(executed).toBe(false);
       expect(queue.snapshot()).toMatchObject({ active: 0, waiting: 0, pausedReason: reason });
-      expect(queue.query({ state: "failed" }).items[0]).toMatchObject({ reason: `queue_blocked_${reason}`, blockedBy: { reason } });
+      expect(queue.query({ state: "cancelled" }).items).toHaveLength(1);
     });
   },
 );

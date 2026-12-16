@@ -7,7 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserTurn } from "../../../../src/adapters/chatgpt-web/browser/browser-worker";
 import { ChatGptBrowserWorker } from "../../../../src/adapters/chatgpt-web/browser/browser-worker";
-import { ChatGptCompactionHandoffAccepted, ChatGptWebAdapterError, chatGptRetainedConversationUnavailableError } from "../../../../src/adapters/chatgpt-web/adapter-error";
+import { browserHelperError } from "../../../../src/adapters/chatgpt-web/browser/browser-helper-error";
+import { CHATGPT_RESPONSE_EXTRACTION_TIMEOUT_MS } from "../../../../src/adapters/chatgpt-web/browser/turn-observation";
+import { LauncherBrowserHelperClient } from "../../../../src/adapters/chatgpt-web/browser/launcher-helper-client";
+import { ChatGptCompactionHandoffAccepted, ChatGptIncompleteResponse, ChatGptWebAdapterError, chatGptRetainedConversationUnavailableError } from "../../../../src/adapters/chatgpt-web/adapter-error";
 import {
   COMPACTION_GENERATION_TIMEOUT_MS,
   COMPACTION_SETTLEMENT_TIMEOUT_MS,
@@ -100,6 +103,22 @@ function controlBinding(instruction: string): { token: string; handoffId: string
   return { token, handoffId };
 }
 
+/** Real helper serialization, protocol parsing and terminal reconstruction; no process/browser. */
+function helperTerminalError(turn: BrowserTurn, error: Error): Error {
+  let received: Error | undefined;
+  const child = {};
+  const client = Object.assign(Object.create(LauncherBrowserHelperClient.prototype), {
+    child,
+    pending: new Map([[turn.traceId, {
+      turn, context: { traceId: turn.traceId }, reject: (failure: Error) => { received = failure; },
+    }]]),
+  }) as { handleLine(child: object, line: string): void; pending: Map<string, unknown> };
+  client.handleLine(child, JSON.stringify(browserHelperError(turn.traceId, error)));
+  expect(client.pending.size).toBe(0);
+  expect(received).toBeInstanceOf(Error);
+  return received!;
+}
+
 test("one browser conversation spans native turns and rotates only at compaction", () => {
   const before = request(false);
   const sameTurn = structuredClone(before);
@@ -172,6 +191,134 @@ test("retained compaction provides one exact same-agent control binding", () => 
   expect(prompt).toContain('"handoff_id":"handoff_22222222222222222222222222222222"');
   expect(prompt).toContain("do not use it with codex_exec, codex_tool_inventory, or any outer Codex tool");
   expect(prompt).toContain("submitted=true");
+});
+
+test("an aborted compaction observer cannot consume a submitted but unobserved summary", async () => {
+  const store = new CompactionTransactionStore();
+  const owner = new AbortController();
+  const transaction = store.begin("aborted-compaction-observer", owner.signal);
+  store.submit(transaction.token, transaction.handoffId, "not committed");
+  const observer = new AbortController();
+  const reason = new DOMException("native compaction interrupted", "AbortError");
+  observer.abort(reason);
+  try {
+    await expect(store.wait(transaction.token, observer.signal)).rejects.toBe(reason);
+    await expect(store.wait(transaction.token)).rejects.toThrow("invalid, expired, or consumed");
+  } finally {
+    store.close();
+  }
+});
+
+for (const [kind, helper] of [
+  ["incomplete", false], ["unknown-event", false], ["cancelled", false],
+  ["incomplete", true], ["unknown-event", true], ["cancelled", true], ["named-abort", true], ["named-cancellation", true],
+] as const) {
+  test(`a submitted retained summary cannot hide a later ${kind} browser failure (helper=${helper})`, async () => {
+    const sourceRequest = request(false);
+    const source = new ChatGptTurnSession({
+      mode: "read-only", browser: Promise.resolve("source complete"), physicalSettlement: Promise.resolve(),
+      trace: new ChatGptTraceFeed(), text: new ChatGptTextFeed(), usageInput: sourceRequest,
+      conversationKey: chatGptConversationKey(sourceRequest, "failed-handoff")!, cancel() {},
+    });
+    const failure = kind === "incomplete" ? new ChatGptIncompleteResponse("Partial checkpoint")
+      : new ChatGptWebAdapterError(kind, { status: kind === "cancelled" || kind === "named-cancellation" ? 499 : 502,
+        errorType: kind === "named-cancellation" ? "client_closed_request" : "upstream_error",
+        code: kind === "cancelled" || kind === "named-cancellation" ? "client_cancelled" : "response_event_unsupported", retryable: false });
+    if (kind === "named-abort" || kind === "named-cancellation") failure.name = "AbortError";
+    const store = new CompactionTransactionStore();
+    let binding: ReturnType<typeof controlBinding> | undefined;
+    const broker = {
+      beginCompactionTransaction: async (traceId: string, signal: AbortSignal) => store.begin(traceId, signal),
+      waitForCompactionHandoff: (token: string, signal: AbortSignal) => store.wait(token, signal),
+      abortCompactionTransaction: (token: string) => store.abort(token),
+    } as unknown as TurnBroker;
+    const worker = {
+      run: async (turn: BrowserTurn) => {
+        const prepared = await turn.prepare();
+        binding = controlBinding(prepared.text);
+        prepared.release();
+        const acceptance = new Promise<void>(resolve => turn.abortSignal!.addEventListener("abort", () => resolve(), { once: true }));
+        store.submit(binding.token, binding.handoffId, "submitted checkpoint");
+        await acceptance;
+        throw helper ? helperTerminalError(turn, failure) : failure;
+      },
+    };
+    try {
+      await expect(requestRetainedCompactionHandoff(worker as never, request(true), source, broker,
+        { localToolsEnabled: true, solAvailable: true, extraHighAvailable: true, proAvailable: true },
+        `failed-handoff-${kind}-${helper}`)).rejects.toMatchObject({
+          name: failure.name, code: failure.code, message: failure.message,
+          ...(failure instanceof ChatGptIncompleteResponse ? { text: failure.text, reason: failure.reason } : {}),
+        });
+      expect(() => store.submit(binding!.token, binding!.handoffId, "late")).toThrow("invalid, expired, or consumed");
+    } finally {
+      store.close();
+    }
+  });
+}
+
+test("a failed native compaction is replayed without resending while new native steering can proceed", async () => {
+  const namespace = `failure-receipt-${Date.now()}-${Math.random()}`;
+  const parsed = request(true);
+  const body = parsed._rawBody as { input: Array<Record<string, unknown>> };
+  body.input[0]!.id = "msg_failure_source";
+  const key = `${namespace}:${chatGptTurnExecutionKey(parsed)}`;
+  const owner = { ownerKey: namespace, traceIds: [namespace], nativeThreadId: namespace, nativeTurnId: "turn_compact" };
+  const failure = new ChatGptIncompleteResponse("uncommitted partial");
+  let starts = 0;
+  const failed = runStructuredCompactionOnce(key, owner, async () => { starts += 1; throw failure; });
+  await expect(failed).rejects.toBe(failure);
+  await Bun.sleep(0); // Physical ownership has retired; the receipt must still remain.
+  const replay = runStructuredCompactionOnce(key, owner, async () => { starts += 1; return "duplicate upload"; });
+  expect(replay).toBe(failed);
+  await expect(replay).rejects.toBe(failure);
+  expect(starts).toBe(1);
+  body.input.push({
+    type: "message", role: "user", id: "msg_new_native_instruction",
+    content: [{ type: "input_text", text: "Continue with a shorter summary." }],
+    internal_chat_message_metadata_passthrough: { turn_id: "turn_compact" },
+  });
+  const nextKey = `${namespace}:${chatGptTurnExecutionKey(parsed)}`;
+  expect(nextKey).not.toBe(key);
+  await expect(runStructuredCompactionOnce(nextKey, owner, async () => { starts += 1; return "new checkpoint"; }))
+    .resolves.toBe("new checkpoint");
+  expect(starts).toBe(2);
+  await expect(existingStructuredCompactionRun(key)).rejects.toBe(failure);
+});
+
+test("native interruption that wins before a compaction promise resolves prevents its commit", async () => {
+  const key = `late-compaction-success-${Date.now()}-${Math.random()}`;
+  const owner = { ownerKey: key, traceIds: [key], nativeThreadId: key, nativeTurnId: key };
+  const reason = new DOMException("native interruption wins", "AbortError");
+  let finish!: (value: string) => void;
+  const pending = runStructuredCompactionOnce(key, owner, () => new Promise<string>(resolve => { finish = resolve; }));
+  const verdict = pending.catch(error => error);
+  await Bun.sleep(0);
+  const cancelled = cancelStructuredCompactionNativeTurn(owner.nativeThreadId, owner.nativeTurnId, reason);
+  finish("late summary must not commit");
+  expect(await verdict).toBe(reason);
+  await cancelled.settlement;
+});
+
+test("long-running compaction failures retain their receipt after physical retirement", async () => {
+  const originalNow = Date.now;
+  const key = `late-failure-receipt-${originalNow()}-${Math.random()}`;
+  let now = originalNow();
+  Date.now = () => now;
+  try {
+    const failure = new Error("long compaction failed");
+    const failed = runStructuredCompactionOnce(key, { ownerKey: key, traceIds: [key] }, async () => {
+      // Legitimate queue/preparation time must not expire the receipt before it exists.
+      now += 31 * 60_000;
+      throw failure;
+    });
+    await expect(failed).rejects.toBe(failure);
+    await Bun.sleep(0);
+    expect(existingStructuredCompactionRun(key)).toBe(failed);
+    await expect(existingStructuredCompactionRun(key)).rejects.toBe(failure);
+  } finally {
+    Date.now = originalNow;
+  }
 });
 
 test("a compaction control token cannot claim the ordinary Codex tool environment", async () => {
@@ -294,9 +441,11 @@ test("active compaction drains an MCP call already queued without an outer Codex
   }
 });
 
-test("a completed retained agent returns an exact checkpoint and its browser is physically retired", async () => {
+test.each(["dom-abort", "worker-reason", "helper-receipt"] as const)(
+  "a completed retained agent returns an exact checkpoint and its browser is physically retired (%s)", async receipt => {
   expect(COMPACTION_GENERATION_TIMEOUT_MS).toBe(15 * 60_000);
-  expect(COMPACTION_SETTLEMENT_TIMEOUT_MS).toBe(120_000);
+  expect(COMPACTION_SETTLEMENT_TIMEOUT_MS).toBe(180_000);
+  expect(COMPACTION_SETTLEMENT_TIMEOUT_MS).toBeGreaterThan(CHATGPT_RESPONSE_EXTRACTION_TIMEOUT_MS);
   const sourceRequest = request(false);
   sourceRequest._chatgptModelFamily = "6";
   const conversationKey = chatGptConversationKey(sourceRequest, "provider")!;
@@ -335,7 +484,10 @@ test("a completed retained agent returns an exact checkpoint and its browser is 
       return await new Promise<string>((_resolve, reject) => {
         const onAbort = () => {
           browserRetired = true;
-          reject(new DOMException("retained handoff browser closed", "AbortError"));
+          // browser-worker rethrows this reason; the launcher/helper round trip reconstructs it.
+          const reason = turn.abortSignal!.reason;
+          reject(receipt === "dom-abort" ? new DOMException("retained handoff browser closed", "AbortError")
+            : receipt === "helper-receipt" ? helperTerminalError(turn, reason) : reason);
         };
         if (turn.abortSignal?.aborted) onAbort();
         else turn.abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -436,7 +588,7 @@ test("retained compaction deadline bounds browser settlement after the control h
     const verdict = pending.catch(error => error);
     await settlementReady;
     mock.timers.tick(COMPACTION_SETTLEMENT_TIMEOUT_MS);
-    expect((await verdict).message).toBe("ChatGPT compaction settlement timed out after 120000ms");
+    expect((await verdict).message).toBe("ChatGPT compaction settlement timed out after 180000ms");
     expect(transactionAborted).toBeTrue();
   } finally {
     mock.timers.reset();
@@ -569,17 +721,10 @@ test("a prior compaction owner times out independently without releasing its phy
   }
 });
 
-test("a rejected exact compaction run is evicted while a successful run remains replayable", async () => {
+test("a successful exact compaction run remains replayable after its source retires", async () => {
   const key = `exact-retry-${Date.now()}-${Math.random()}`;
   const owner = { ownerKey: `owner-${key}`, traceIds: [`trace-${key}`] };
   let starts = 0;
-  await expect(runStructuredCompactionOnce(key, owner, async () => {
-    starts += 1;
-    throw new Error("first handoff failed");
-  })).rejects.toThrow("first handoff failed");
-  await Bun.sleep(0);
-  expect(existingStructuredCompactionRun(key)).toBeUndefined();
-
   const retry = runStructuredCompactionOnce(key, owner, async () => {
     starts += 1;
     return "recovered checkpoint";
@@ -587,7 +732,7 @@ test("a rejected exact compaction run is evicted while a successful run remains 
   expect(runStructuredCompactionOnce(key, owner, async () => "must not start")).toBe(retry);
   await expect(retry).resolves.toBe("recovered checkpoint");
   await expect(existingStructuredCompactionRun(key)).resolves.toBe("recovered checkpoint");
-  expect(starts).toBe(2);
+  expect(starts).toBe(1);
 });
 
 test("operator cancellation aborts the shared structured compaction owner", async () => {
@@ -608,7 +753,7 @@ test("operator cancellation aborts the shared structured compaction owner", asyn
   expect(await cancelStructuredCompactionTrace(traceId, new Error("operator cancelled"))).toBe(1);
   await expect(run).rejects.toThrow("operator cancelled");
   expect(aborted).toBeTrue();
-  expect(existingStructuredCompactionRun(key)).toBeUndefined();
+  expect(existingStructuredCompactionRun(key)).toBe(run);
 });
 
 test("native interruption before registration prevents the detached compaction from starting", async () => {
@@ -1572,7 +1717,7 @@ test("cancel-all waits for physical settlement of a fresh compaction fallback", 
   }
 });
 
-test("a timed-out fresh compaction retains its owner until helper cleanup completes", async () => {
+test("a timed-out fresh compaction retains its owner and replays failure after helper cleanup", async () => {
   const root = mkdtempSync(join(shortSocketTempRoot(), "cgw-timeout-cleanup-"));
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
@@ -1609,8 +1754,8 @@ test("a timed-out fresh compaction retains its owner until helper cleanup comple
   const adapter = createChatGptWebAdapter(provider);
   const events: AdapterEvent[] = [];
   const runs: Promise<void>[] = [];
-  const observe = () => {
-    const run = adapter.runTurn!(request(true), { headers: new Headers() }, event => events.push(event));
+  const observe = (parsed = request(true)) => {
+    const run = adapter.runTurn!(parsed, { headers: new Headers() }, event => events.push(event));
     runs.push(run);
     return run;
   };
@@ -1635,6 +1780,15 @@ test("a timed-out fresh compaction retains its owner until helper cleanup comple
     expect(events.filter(event => event.type === "error")).toHaveLength(2);
     expect(events.some(event => event.type === "done")).toBeFalse();
     await observe();
+    expect(browserStarts).toBe(1);
+    expect(events.at(-1)).toMatchObject({ type: "error", code: "compaction_handoff_timeout", retryable: false });
+    const next = request(true);
+    (next._rawBody as { input: unknown[] }).input.push({
+      type: "message", role: "user", id: "msg_continue_after_timeout",
+      content: [{ type: "input_text", text: "Continue with a shorter checkpoint." }],
+      internal_chat_message_metadata_passthrough: { turn_id: "turn_compact" },
+    });
+    await observe(next);
     expect(browserStarts).toBe(2);
     expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "stop", endTurn: true });
   } finally {

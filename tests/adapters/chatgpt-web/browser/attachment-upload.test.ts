@@ -1,6 +1,8 @@
 // Adapted from miuuyy/codex-chatgpt-web (MIT; see LICENSES).
 import {test,expect,spyOn} from "bun:test";
-import {chromium,type Browser} from "playwright-core";
+import type { Browser } from "playwright-core";
+import assert from "node:assert/strict";
+import { domChromium as chromium } from "../../../fixtures/dom-browser";
 import {observeChatGptAttachmentUploads} from "../../../../src/adapters/chatgpt-web/browser/attachment-upload";
 import {ChatGptBrowserWorker} from "../../../../src/adapters/chatgpt-web/browser/browser-worker";
 import {ChatGptWebAdapterError} from "../../../../src/adapters/chatgpt-web/adapter-error";
@@ -160,7 +162,7 @@ test.skipIf(!executable)('HTTP 200 processing errors fail and unrelated uploads 
    await page.evaluate(async()=>{await fetch('/backend-api/files/process_upload_stream',{method:'POST',body:JSON.stringify({file_name:'other.png'})});});
    let returned=false;void observer.wait().then(()=>{returned=true;},()=>{});await Bun.sleep(80);expect(returned).toBe(false);
    await page.evaluate(async()=>{await fetch('/backend-api/files/process_upload_stream',{method:'POST',body:JSON.stringify({file_name:'wanted.png'})});});
-   await expect(observer.wait()).rejects.toThrow('file.processing.error');
+   await assert.rejects(observer.wait(), /file\.processing\.error/);
   }finally{await observer.dispose();}
  },async request=>{const body=await request.json() as any;return new Response(JSON.stringify({event:body.file_name==='wanted.png'?'file.processing.error':'file.processing.completed'})+'\n',{headers:{'content-type':'application/x-ndjson'}});});
 },10000);
@@ -168,7 +170,7 @@ test.skipIf(!executable)('HTTP 200 processing errors fail and unrelated uploads 
 test.skipIf(!executable)('unfinished processing is cancelled without leaking the browser observation',async()=>{
  await fixture(async(browser,base)=>{
   const page=await browser.newPage();await page.goto(base);const observer=await observeChatGptAttachmentUploads(page,['wanted.png']);
-  try{await expect(observer.wait(AbortSignal.timeout(80))).rejects.toThrow();}finally{await observer.dispose();}
+  try{await assert.rejects(observer.wait(AbortSignal.timeout(80)));}finally{await observer.dispose();}
   expect(await page.evaluate(()=>document.title)).toBe('');
  },()=>new Response(''));
 },10000);
@@ -194,7 +196,7 @@ test.skipIf(!executable)('file-ready without terminal completion fails when the 
   const observer=await observeChatGptAttachmentUploads(page,['wanted.png']);
   try{
    await page.evaluate(async()=>{await fetch('/backend-api/files/process_upload_stream',{method:'POST',body:JSON.stringify({file_name:'wanted.png'})});});
-   await expect(observer.wait(AbortSignal.timeout(3000))).rejects.toThrow('without a completion event');
+   await assert.rejects(observer.wait(AbortSignal.timeout(3000)), /without a completion event/);
   }finally{await observer.dispose();}
  },()=>new Response(JSON.stringify({event:'file.processing.file_ready'})+'\n',{headers:{'content-type':'application/x-ndjson'}}));
 },10000);

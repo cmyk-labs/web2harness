@@ -9,7 +9,8 @@ import { handoffCalls } from "./handoff-gateway";
 import { classifyHandoffRejection, handoffRejectionDiagnostics, HandoffValidationError, isHandoffRejectionCode } from "./handoff-validation";
 import { ChatGptWebAdapterError, chatGptResponseFailure, isChatGptResponseFailureCode } from "../adapter-error";
 import { requireLicense } from "../../../licensing/service";
-import { isCompletionFenceState, isCompletionFenceCommit, type CompletionFenceState, type CompletionFenceCommit } from "./completion-fence";
+import { isCompletionFenceState, isCompletionFenceCommit, isTextContinuationReservation, isTextContinuationReservationId,
+  type CompletionFenceState, type CompletionFenceCommit, type TextContinuationReservation } from "./completion-fence";
 import {
   CompactionTransactionStore,
   type CompactionTransactionHandle,
@@ -98,6 +99,8 @@ interface TurnChannel {
   completionCommitted: boolean;
   completionRevision?: number;
   completionObservedState?: string;
+  /** Owner-only, irreversible until retirement; never counts as observed MCP activity. */
+  textContinuation?: { expectedRevision: number; reservation: Extract<TextContinuationReservation, { state: "reserved" }> };
   retirementWaiters: Set<SafeWaiter<void>>;
   batchTimer?: ReturnType<typeof setTimeout>;
   handoff?: ToolBatchHandoff;
@@ -123,6 +126,7 @@ interface BrokerRequest {
     | "owner_complete"
     | "owner_completion_fence_begin"
     | "owner_completion_fence_commit"
+    | "owner_text_continuation_reserve"
     | "owner_wait_retirement"
     | "owner_revoke"
     | "owner_safe_wait_start"
@@ -148,6 +152,8 @@ interface BrokerRequest {
   callId?: string;
   activityId?: string;
   revision?: number;
+  attempt?: number;
+  reservationId?: string;
   toolResult?: BrokerToolResult;
   handoffId?: string;
   summary?: string;
@@ -262,7 +268,8 @@ export interface TurnBrokerOwner {
   requestCompaction(token: string, queuedResult: BrokerToolResult): number | Promise<number>;
   compactionDeliveryCount(token: string): number | Promise<number>;
   beginCompletionFence(token: string): CompletionFenceState | Promise<CompletionFenceState>;
-  commitCompletionFence(token: string, revision: number, browserReply?: string): CompletionFenceCommit | Promise<CompletionFenceCommit>;
+  reserveTextContinuation?(token: string, expectedRevision: number, attempt: number): TextContinuationReservation | Promise<TextContinuationReservation>;
+  commitCompletionFence(token: string, revision: number, browserReply?: string, reservationId?: string): CompletionFenceCommit | Promise<CompletionFenceCommit>;
   waitForRetirement(token: string, signal?: AbortSignal): Promise<void>;
   revoke(token: string, reason?: Error): void | Promise<void>;
   retireUnreceivedHandoff?(token: string): boolean | Promise<boolean>;
@@ -566,10 +573,41 @@ export class TurnBroker implements TurnBrokerOwner {
   retireUnreceivedHandoff(token: string): boolean {
     this.prune();
     const channel = this.channels.get(token);
-    if (!channel?.handoff || channel.safe || channel.completionCommitted || channel.activityRevision !== 0
+    if (!channel?.handoff || channel.safe || channel.completionCommitted || channel.textContinuation || channel.activityRevision !== 0
       || channel.activities.size || channel.invocations.size || channel.handoff.canFinishWebRound) return false;
     this.revoke(token);
     return true;
+  }
+
+  reserveTextContinuation(token: string, expectedRevision: number, attempt: number): TextContinuationReservation {
+    this.prune();
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0
+      || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error("Invalid text continuation reservation request");
+    const channel = this.channels.get(token);
+    if (!channel) throw new Error("turn token is invalid or expired");
+    if (channel.safe) return { state: "denied", reason: "manual" };
+    if (channel.completionCommitted) return { state: "denied", reason: "terminal" };
+    if (!channel.handoff) return { state: "denied", reason: "unsupported" };
+    const previous = channel.textContinuation;
+    if (previous && attempt < previous.reservation.attempt) return { state: "denied", reason: "stale_reservation" };
+    if (previous && attempt === previous.reservation.attempt) {
+      // Only the identical current request is a retry; it cannot change the active reservation.
+      return expectedRevision === previous.expectedRevision ? { ...previous.reservation } : { state: "revision_changed" };
+    }
+    if (attempt !== (previous?.reservation.attempt ?? 0) + 1) return { state: "denied", reason: "attempt_out_of_order" };
+    const denial = channel.handoff.textContinuationDenial;
+    if (denial) return { state: "denied", reason: denial };
+    if (channel.activities.size || channel.invocations.size || channel.queuedCallIds.length || channel.deliveredCallIds.size) return { state: "busy" };
+    if (expectedRevision !== channel.activityRevision) return { state: "revision_changed" };
+    // No await between checking quiescence and closing admission. A racing claim either owns
+    // an activity already (busy), or observes this lock before it can create one.
+    const reservation: Extract<TextContinuationReservation, { state: "reserved" }> = {
+      state: "reserved", reservationId: `continuation_${randomBytes(24).toString("hex")}`,
+      attempt, revision: channel.activityRevision,
+    };
+    channel.textContinuation = { expectedRevision, reservation };
+    diagnosticEvent("info", "tool.text_continuation_reserved", { traceId: channel.traceId, attempt, revision: channel.activityRevision });
+    return { ...reservation };
   }
 
   beginCompletionFence(token: string): CompletionFenceState {
@@ -594,19 +632,28 @@ export class TurnBroker implements TurnBrokerOwner {
     return { state: "ready", revision: channel.activityRevision, ...toolBatch };
   }
 
-  commitCompletionFence(token: string, revision: number, browserReply?: string): CompletionFenceCommit {
+  commitCompletionFence(token: string, revision: number, browserReply?: string, reservationId?: string): CompletionFenceCommit {
     this.prune();
     if (!Number.isSafeInteger(revision) || revision < 0) {
       throw new Error("turn completion fence revision is invalid");
     }
     const channel = this.channels.get(token);
     if (!channel) throw new Error("turn token is invalid or expired");
+    if (reservationId !== channel.textContinuation?.reservation.reservationId) {
+      throw new Error("Text continuation completion requires the current owner reservation");
+    }
     const current = this.beginCompletionFence(token);
     if (current.state === "activity_in_flight" || current.state === "awaiting_intent") return current;
     if (current.revision !== revision) return { state: "revision_changed", revision: current.revision };
     const committed = (): CompletionFenceCommit => ({ state: "committed", revision,
       ...(channel.handoff ? { awaitingToolResults: channel.handoff.terminalIntent?.kind === "tools" } : {}) });
-    if (current.state === "already_committed") return committed();
+    if (current.state === "already_committed") {
+      if (channel.textContinuation) {
+        const terminal = channel.handoff?.terminalIntent;
+        if (terminal?.kind !== "final" || terminal.answer !== browserReply) throw new Error("Conflicting text continuation final answer");
+      }
+      return committed();
+    }
     if (channel.handoff?.canAcceptBrowserReply) {
       // Owner-only observation, AFTER a fresh completed DOM projection and the activity revision
       // check. MCP claims cannot inject this text or turn an accepted batch into a plain answer.
@@ -1070,7 +1117,7 @@ export class TurnBroker implements TurnBrokerOwner {
     if (!request || typeof request !== "object" || typeof request.id !== "string" || request.id.length === 0 || request.id.length > 256) {
       throw new Error("turn broker request id is invalid");
     }
-    if (!["owner_register_handoff", "owner_wait_handoff", "owner_deliver_handoff", "claim", "resolve", "release", "invoke", "owner_status", "owner_register", "owner_register_safe", "owner_update", "owner_safe_sent", "owner_next", "owner_complete", "owner_completion_fence_begin", "owner_completion_fence_commit", "owner_wait_retirement", "owner_revoke", "owner_safe_wait_start", "owner_safe_wait_completion", "owner_request_compaction", "owner_compaction_delivery_count", "safe_start", "safe_complete", "activity_complete", "submit_compaction_handoff", "handoff_submit", "handoff_yield", "handoff_finish"].includes(request.method)) {
+    if (!["owner_register_handoff", "owner_wait_handoff", "owner_deliver_handoff", "claim", "resolve", "release", "invoke", "owner_status", "owner_register", "owner_register_safe", "owner_update", "owner_safe_sent", "owner_next", "owner_complete", "owner_completion_fence_begin", "owner_completion_fence_commit", "owner_text_continuation_reserve", "owner_wait_retirement", "owner_revoke", "owner_safe_wait_start", "owner_safe_wait_completion", "owner_request_compaction", "owner_compaction_delivery_count", "safe_start", "safe_complete", "activity_complete", "submit_compaction_handoff", "handoff_submit", "handoff_yield", "handoff_finish"].includes(request.method)) {
       throw new Error("turn broker method is invalid");
     }
   }
@@ -1108,7 +1155,7 @@ export class TurnBroker implements TurnBrokerOwner {
     }
     if (request.method === "owner_status") {
       return { protocolVersion: 5, handoffProtocol: TOOL_BATCH_HANDOFF_PROTOCOL,
-        handoffProtocols: [HANDOFF_V1, HANDOFF_V2], browserReplyFence: true, acceptingExternalOwners: this.acceptingExternalOwners };
+        handoffProtocols: [HANDOFF_V1, HANDOFF_V2], browserReplyFence: true, textContinuation: true, acceptingExternalOwners: this.acceptingExternalOwners };
     }
     if (request.method === "owner_register_handoff") {
       const environment = ownerEnvironment(request.environment);
@@ -1171,13 +1218,18 @@ export class TurnBroker implements TurnBrokerOwner {
       if (!request.token) throw new Error("turn owner token is required");
       return this.beginCompletionFence(request.token);
     }
+    if (request.method === "owner_text_continuation_reserve") {
+      if (!request.token) throw new Error("turn owner token is required");
+      return this.reserveTextContinuation(request.token, request.revision!, request.attempt!);
+    }
     if (request.method === "owner_completion_fence_commit") {
       if (!request.token) throw new Error("turn owner token is required");
       if (!Number.isSafeInteger(request.revision) || request.revision! < 0) {
         throw new Error("turn completion fence revision is invalid");
       }
-      if (request.browserReply !== undefined && (typeof request.browserReply !== "string" || request.browserReply.length > 5_000_000)) throw new Error("Invalid observed browser reply");
-      return this.commitCompletionFence(request.token, request.revision!, request.browserReply);
+      if (request.browserReply !== undefined && typeof request.browserReply !== "string") throw new Error("Invalid observed browser reply");
+      if (request.reservationId !== undefined && !isTextContinuationReservationId(request.reservationId)) throw new Error("Invalid text continuation reservation id");
+      return this.commitCompletionFence(request.token, request.revision!, request.browserReply, request.reservationId);
     }
     if (request.method === "owner_wait_retirement") {
       if (!request.token) throw new Error("turn owner token is required");
@@ -1244,6 +1296,7 @@ export class TurnBroker implements TurnBrokerOwner {
       } else if (contract === "safe") {
         throw new Error("Zero Risk MCP contract requires a Zero Risk request id");
       }
+      if (activeChannel.textContinuation) throw new Error("Tool requests are blocked during text continuation");
       if (typeof request.activityId !== "string" || !/^activity_[A-Za-z0-9_-]{16,128}$/.test(request.activityId)) {
         throw new Error("turn activity id is invalid");
       }
@@ -1310,6 +1363,7 @@ export class TurnBroker implements TurnBrokerOwner {
       return { released: true };
     }
     if (request.method === "resolve") return { environment: binding.channel.environment };
+    if (binding.channel.textContinuation) throw new Error("Tool requests are blocked during text continuation");
     this.assertSafeHarnessRunning(binding.channel);
     if (binding.channel.completionCommitted) throw new Error("Web round completion is already committed");
     const handoff = binding.channel.handoff;
@@ -1729,12 +1783,23 @@ export class RemoteTurnBroker implements TurnBrokerOwner {
     return response;
   }
 
-  async commitCompletionFence(token: string, revision: number, browserReply?: string): Promise<CompletionFenceCommit> {
+  async reserveTextContinuation(token: string, expectedRevision: number, attempt: number): Promise<TextContinuationReservation> {
+    const status = await callTurnBroker<{ textContinuation?: boolean }>(this.socketPath, { method: "owner_status" });
+    if (status.textContinuation !== true) return { state: "denied", reason: "unsupported" };
+    const response = await callTurnBroker<unknown>(this.socketPath, {
+      method: "owner_text_continuation_reserve", token, revision: expectedRevision, attempt,
+    });
+    if (!isTextContinuationReservation(response)) throw new Error("Turn owner received an invalid text continuation reservation; restart the runtime and helper together");
+    return response;
+  }
+
+  async commitCompletionFence(token: string, revision: number, browserReply?: string, reservationId?: string): Promise<CompletionFenceCommit> {
     const response = await callTurnBroker<unknown>(this.socketPath, {
       method: "owner_completion_fence_commit",
       token,
       revision,
       ...(browserReply !== undefined ? { browserReply } : {}),
+      ...(reservationId !== undefined ? { reservationId } : {}),
     });
     if (!isCompletionFenceCommit(response)) throw new Error("Turn owner received an invalid completion fence result; restart the runtime and helper together");
     return response;

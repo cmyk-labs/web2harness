@@ -91,14 +91,27 @@ test("readback cannot repair upstream errors, conflicting identities, interrupti
   for (const change of [
     { status: "finished_partial" },
     { metadata: { is_complete: false } },
-    { metadata: { finish_details: { type: "length" } } },
   ]) {
     const snapshot = saved(); snapshot.mapping.answer.message = { ...final, ...change } as typeof final;
-    expect(pending().reconcileSavedConversation(snapshot)).toMatchObject({ state: "rejected", reason: JSON.stringify(change).includes("\"length\"") ? "response_output_limit" : "response_message_incomplete" });
+    expect(pending().reconcileSavedConversation(snapshot)).toMatchObject({ state: "rejected", reason: "response_message_incomplete" });
   }
   const conflict: any = saved();
   conflict.mapping.hidden.message = { ...final, id: "hidden" };
   expect(pending().reconcileSavedConversation(conflict)).toMatchObject({ state: "rejected", reason: "response_final_message_ambiguous" });
   const known = pending([{ message: { ...final, id: "hidden", end_turn: false, metadata: { parent_id: "user" } } }]);
   expect(known.reconcileSavedConversation(saved())).toMatchObject({ state: "rejected", reason: "response_identity_mismatch" });
+});
+
+test("length-limited saved readback preserves verified public text as incomplete on the exact current branch", () => {
+  const snapshot = saved();
+  snapshot.mapping.answer.message = { ...final, metadata: { is_complete: false, finish_details: { type: "length" } } };
+  const source = pending();
+  expect(source.reconcileSavedConversation(snapshot)).toEqual({ state: "incomplete", reason: "max_output_tokens",
+    text: "Exact **answer**", messageId: "answer", conversationId: "chat", userMessageId: "user" });
+  expect(responseSourceBlocksFallback(source.result())).toBeTrue();
+  expect(JSON.stringify(source)).not.toContain("NEVER_EXPOSE_PRIVATE");
+  expect(pending().reconcileSavedConversation({ ...snapshot, conversation_id: "foreign" }).state).toBe("awaiting_final");
+  const unrelated = structuredClone(snapshot);
+  unrelated.mapping.answer.parent = "old";
+  expect(pending().reconcileSavedConversation(unrelated).state).toBe("awaiting_final");
 });

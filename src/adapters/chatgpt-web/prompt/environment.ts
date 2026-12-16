@@ -1,9 +1,42 @@
+/*
+ * Native compaction/calendar recovery in this file, thread-environment.ts,
+ * codex-rollout-environment.ts and tests/adapters/chatgpt-web/prompt/environment.test.ts
+ * adapts miuuyy/codex-chatgpt-web #861 (vechen):
+ * https://github.com/miuuyy/codex-chatgpt-web/commit/6f43747eb5585ca623c0617e729826dfd680c5b7
+ * Repeated native grants also use the applicable prerequisite from:
+ * https://github.com/miuuyy/codex-chatgpt-web/commit/8d3729139439708d0da12526c7961484f5e9dce8
+ * Local adaptation keeps the rollout resolver's existing return contract.
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 codex-chatgpt-web contributors
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isWithinRoot } from "./relative-path";
 import { isReadableCompactionSummaryText, OPAQUE_COMPACTION_NOTE } from "../../../responses/compaction";
-import { readNativeThreadDelegation } from "../../../responses/native-context";
+import { isNativeUserGoalUpdate, readNativeThreadDelegation } from "../../../responses/native-context";
 import type { CodexContentPart, CodexParsedRequest, CodexTool } from "../../../types";
-import { isAcceptedCompactionContinuation, recoverCompactionInstruction } from "../conversation/compaction-continuation";
+import { isAcceptedCompactionContinuation, previousCompletedCompactionSource, recoverCompactionInstruction } from "../conversation/compaction-continuation";
 
 export type ChatGptSandboxPolicy =
   | { type: "dangerFullAccess" }
@@ -45,6 +78,8 @@ export interface ChatGptTurnUserRevision {
   content: unknown;
   turnId?: string;
   itemId?: string;
+  /** Original producer history ID when a goal edit belongs to the active task. */
+  nativeTurnId?: string;
 }
 
 export const CHATGPT_TURN_REVISION_CONFLICT_MESSAGE =
@@ -262,17 +297,32 @@ function latestChatGptTurnUserRevision(parsed: CodexParsedRequest, expectedTurnI
   const input = Array.isArray(body?.input) ? body.input : [];
   const metadata = clientTurnMetadata(parsed);
   const recovered = recoverCheckpoint ? recoverCompactionInstruction(parsed, extractChatGptTurnIdentity(parsed)) : undefined;
-  for (let index = input.length - 1; index >= 0; index -= 1) {
-    const revision = userRevision(input[index], expectedTurnId, metadata);
-    if (revision) {
-      // Native compaction can drop goals/delegations while retaining earlier human input.
-      // Only the exact completed checkpoint can recover that synthetic task; steering wins.
-      return recovered?.sourceWasSyntheticInstruction && index < recovered.summaryIndex
-        && isAcceptedCompactionContinuation(parsed, extractChatGptTurnIdentity(parsed), revision)
-        ? recovered.source : revision;
-    }
+  const latest = nativeUserRevisions(input, expectedTurnId, metadata).at(-1);
+  if (latest) {
+    const { revision, index } = latest;
+    return recovered?.sourceWasSyntheticInstruction && index < recovered.summaryIndex
+      && isAcceptedCompactionContinuation(parsed, extractChatGptTurnIdentity(parsed), revision)
+      ? recovered.source : revision;
   }
   return recovered?.source;
+}
+
+// Adapted from upstream c3b24da038d7 / beee796101f4 (MIT). A host-attributed goal edit
+// changes the task but its auto-compact history ID is not a different execution owner.
+function nativeUserRevisions(input: unknown[], expectedTurnId?: string, metadata?: Record<string, unknown>) {
+  const revisions: Array<{ index: number; revision: ChatGptTurnUserRevision }> = [];
+  let instructionTurnId: string | undefined;
+  for (let index = 0; index < input.length; index += 1) {
+    let revision = userRevision(input[index], expectedTurnId, metadata);
+    if (!revision) continue;
+    if (isNativeUserGoalUpdate(record(input[index])!)) {
+      if (expectedTurnId !== undefined && instructionTurnId === expectedTurnId) {
+        revision = { ...revision, nativeTurnId: revision.turnId, turnId: expectedTurnId };
+      }
+    } else instructionTurnId = revision.turnId;
+    revisions.push({ index, revision });
+  }
+  return revisions;
 }
 
 function userRevision(value: unknown, expectedTurnId?: string, metadata?: Record<string, unknown>): ChatGptTurnUserRevision | undefined {
@@ -296,14 +346,14 @@ export function chatGptTurnUserRevisionHistory(parsed: CodexParsedRequest): Chat
   const metadata = clientTurnMetadata(parsed);
   const recovered = recoverCompactionInstruction(parsed, extractChatGptTurnIdentity(parsed));
   const input = Array.isArray(body?.input) ? body.input : [];
-  const prefix = recovered?.sourceWasSyntheticInstruction ? input.slice(0, recovered.summaryIndex) : [];
-  const retained = prefix.map(value => userRevision(value, turnId, metadata)).filter(value => value !== undefined).at(-1);
+  const nativeRevisions = nativeUserRevisions(input, turnId, metadata);
+  const retained = recovered?.sourceWasSyntheticInstruction
+    ? nativeRevisions.filter(({ index }) => index < recovered.summaryIndex).at(-1)?.revision : undefined;
   const recoverSyntheticInstruction = recovered?.sourceWasSyntheticInstruction && (!retained
     || isAcceptedCompactionContinuation(parsed, extractChatGptTurnIdentity(parsed), retained));
-  const revisions = input.slice(recoverSyntheticInstruction ? recovered!.summaryIndex + 1 : 0).flatMap(value => {
-    const revision = userRevision(value, turnId, metadata);
-    return revision ? [revision] : [];
-  });
+  const revisions = nativeRevisions
+    .filter(({ index }) => !recoverSyntheticInstruction || index > recovered!.summaryIndex)
+    .map(({ revision }) => revision);
   if (recoverSyntheticInstruction) return [recovered!.source, ...revisions];
   return revisions.length > 0 ? revisions : recovered ? [recovered.source] : [];
 }
@@ -320,7 +370,12 @@ export function findChatGptCompactionSourceRevision(
   parsed: CodexParsedRequest, options: { recoverCheckpoint?: boolean } = {},
 ): ChatGptTurnUserRevision | undefined {
   if (!parsed._compactionRequest) throw new Error("ChatGPT web compaction source requires a compaction request");
-  return latestChatGptTurnUserRevision(parsed, extractChatGptTurnIdentity(parsed).turnId, options.recoverCheckpoint !== false);
+  const identity = extractChatGptTurnIdentity(parsed);
+  const source = latestChatGptTurnUserRevision(parsed, identity.turnId, options.recoverCheckpoint !== false);
+  if (source || options.recoverCheckpoint === false) return source;
+  const compaction = record(clientTurnMetadata(parsed)?.compaction);
+  return compaction?.trigger === "auto" && compaction.phase === "pre_turn"
+    ? previousCompletedCompactionSource(parsed, identity) : undefined;
 }
 
 /** A completed checkpoint binds an older instruction to this exact continuing native turn. */
@@ -333,8 +388,31 @@ export function isChatGptCompactionContinuation(parsed: CodexParsedRequest): boo
     && isAcceptedCompactionContinuation(parsed, identity, revision);
 }
 
+export interface ChatGptEnvironmentClaim {
+  environment: ChatGptTurnEnvironment;
+  /**
+   * Codex's permission-profile envelope states filesystem access only; the network policy lives
+   * in the native turn context. Only the legacy sandbox_mode envelope carried a network statement.
+   */
+  statesNetworkAccess: boolean;
+  filesystemXml?: string;
+}
+
+function environmentClaim(parsed: CodexParsedRequest, text: string): ChatGptEnvironmentClaim {
+  const filesystem = text.match(/<filesystem>[\s\S]*?<\/filesystem>/g);
+  return {
+    ...(filesystem?.length === 1 ? { filesystemXml: filesystem[0] } : {}),
+    environment: parseChatGptEnvironmentText(parsed, text),
+    statesNetworkAccess: /<network_access\b/i.test(text) || /network access is /i.test(text),
+  };
+}
+
 /** Parse a claim only: the caller must compare it with this turn's native rollout authority. */
 export function extractChatGptContinuationEnvironmentClaim(parsed: CodexParsedRequest): ChatGptTurnEnvironment {
+  return extractChatGptContinuationEnvironmentClaimDetails(parsed).environment;
+}
+
+export function extractChatGptContinuationEnvironmentClaimDetails(parsed: CodexParsedRequest): ChatGptEnvironmentClaim {
   const turnId = extractChatGptTurnIdentity(parsed).turnId;
   const body = record(parsed._rawBody);
   const updates = (Array.isArray(body?.input) ? body.input : []).flatMap(value => {
@@ -352,7 +430,47 @@ export function extractChatGptContinuationEnvironmentClaim(parsed: CodexParsedRe
     });
   });
   if (updates.length !== 1) throw new Error("Compaction continuation requires one current native environment claim");
-  return parseChatGptEnvironmentText(parsed, updates[0]!);
+  return environmentClaim(parsed, updates[0]!);
+}
+
+/**
+ * Pre-turn native compaction can rebuild the current preamble before retained older
+ * instructions, without a bridge-owned checkpoint. These items are claims only;
+ * the rollout reader must match both against its latest native replacement history.
+ */
+export function extractChatGptNativeCompactionEnvironment(parsed: CodexParsedRequest): {
+  claim: ChatGptEnvironmentClaim;
+  items: Record<string, unknown>[];
+} | undefined {
+  const turnId = extractChatGptTurnIdentity(parsed).turnId;
+  const body = record(parsed._rawBody);
+  const input = Array.isArray(body?.input) ? body.input : [];
+  if (!turnId) return undefined;
+  const claims = input.flatMap((value, index) => {
+    const item = record(value);
+    return hasEnvironmentContextFragment(item) && (itemTurnId(item) === undefined || itemTurnId(item) === turnId)
+      ? [{ item, index }] : [];
+  });
+  if (claims.length !== 1) return undefined;
+  const { item, index } = claims[0]!;
+  const kinds = record(item.internal_chat_message_metadata_passthrough)?.content_item_kinds;
+  if (itemTurnId(item) !== turnId || typeof item.id !== "string" || !item.id
+    || !Array.isArray(kinds) || !kinds.includes("environments.environment_context")) return undefined;
+  const checkpoints = input.flatMap((value, index) => {
+    const item = record(value);
+    return item?.type === "compaction" ? [{ item, index }] : [];
+  });
+  if (checkpoints.length !== 1) return undefined;
+  const checkpoint = checkpoints[0]!;
+  const checkpointTurnId = itemTurnId(checkpoint.item);
+  const activeIndex = input.findLastIndex(value => isNativeInstruction(record(value), clientTurnMetadata(parsed)));
+  if (checkpoint.index <= index || activeIndex <= checkpoint.index
+    || (checkpointTurnId !== undefined && checkpointTurnId !== turnId)
+    || itemTurnId(input[activeIndex]) !== turnId
+    || typeof record(input[activeIndex])?.id !== "string" || !record(input[activeIndex])?.id
+    || typeof checkpoint.item.id !== "string" || !checkpoint.item.id
+    || typeof checkpoint.item.encrypted_content !== "string" || !checkpoint.item.encrypted_content) return undefined;
+  return { claim: extractChatGptContinuationEnvironmentClaimDetails(parsed), items: [item, checkpoint.item] };
 }
 
 /**
@@ -361,6 +479,10 @@ export function extractChatGptContinuationEnvironmentClaim(parsed: CodexParsedRe
  * only for a same-turn pair; the store must compare it with the current canonical rollout.
  */
 export function extractChatGptSteeringEnvironmentClaim(parsed: CodexParsedRequest): ChatGptTurnEnvironment | undefined {
+  return extractChatGptSteeringEnvironmentClaimDetails(parsed)?.environment;
+}
+
+export function extractChatGptSteeringEnvironmentClaimDetails(parsed: CodexParsedRequest): ChatGptEnvironmentClaim | undefined {
   const turnId = extractChatGptTurnIdentity(parsed).turnId;
   if (!turnId) return undefined;
   const body = record(parsed._rawBody);
@@ -389,44 +511,71 @@ export function extractChatGptSteeringEnvironmentClaim(parsed: CodexParsedReques
     const instruction = record(input[index]);
     if (typeof instruction?.id !== "string" || !instruction.id) continue;
     const text = environmentBeforeUser(input, index, turnId, metadata);
-    if (text) return parseChatGptEnvironmentText(parsed, text);
+    if (text) return environmentClaim(parsed, text);
   }
   return undefined;
 }
 
 /**
  * Native world-state diffs omit unchanged cwd/shell at midnight but repeat the filesystem
- * profile. Recognize the observed unrestricted calendar fragment as a claim only: the store
+ * profile. Recognize the calendar fragment as a claim only: the store
  * still requires this exact turn's native rollout and corroborating current sandbox metadata.
  * Unknown profiles/fields are deliberately not classified as permission-neutral updates.
  */
 export function hasChatGptCalendarEnvironmentDelta(parsed: CodexParsedRequest): boolean {
+  return extractChatGptCalendarEnvironmentDelta(parsed) !== undefined;
+}
+
+export function extractChatGptCalendarEnvironmentDelta(parsed: CodexParsedRequest): {
+  workspaceRoots: string[][];
+  filesystemProfiles: string[];
+} | undefined {
   const metadata = clientTurnMetadata(parsed);
   const turnId = extractChatGptTurnIdentity(parsed).turnId;
-  if (!metadata || !turnId) return false;
+  if (!metadata || !turnId) return undefined;
   const body = record(parsed._rawBody);
   const input = Array.isArray(body?.input) ? body.input : [];
   const activeIndex = input.findLastIndex(value => isNativeInstruction(record(value), metadata));
   const active = record(input[activeIndex]);
-  if (itemTurnId(active) !== turnId || typeof active?.id !== "string" || !active.id) return false;
+  if (itemTurnId(active) !== turnId || typeof active?.id !== "string" || !active.id) return undefined;
 
   let deltas = 0;
+  const workspaceRoots: string[][] = [];
+  const filesystemProfiles: string[] = [];
   for (let index = activeIndex + 1; index < input.length; index += 1) {
     const item = record(input[index]);
     if (!hasEnvironmentContextFragment(item)) continue;
-    if (item.role !== "user" || itemTurnId(item) !== turnId || typeof item.id !== "string" || !item.id
-      || !hasAssistantOutputBetween(input, activeIndex + 1, index)) return false;
+    if (item.role !== "user" || itemTurnId(item) !== turnId || typeof item.id !== "string" || !item.id) return undefined;
     const text = rawMessageText(item).trim();
-    // Match the whole native fragment, not just the presence of a disabled profile: another
+    // Match the whole native fragment, not just the presence of a permission profile: another
     // profile, a malformed cwd, or any additional permission declaration must fail closed.
-    if (!/^<environment_context>\s*<current_date>\d{4}-\d{2}-\d{2}<\/current_date>\s*(?:<timezone>[^<>]+<\/timezone>\s*)?<filesystem>\s*<permission_profile type="disabled">\s*<file_system type="unrestricted"\s*\/>\s*<\/permission_profile>\s*<\/filesystem>\s*<\/environment_context>$/.test(text)
+    // Native midnight updates can also repeat a worker inventory. Its exact name-only
+    // shape is contextual; it grants neither filesystem authority nor child ownership.
+    // Upstream 890153cf78bf (MIT): Codex also renders UUID inventory lines. Names
+    // and inventory UUIDs remain context only, never proof of child ownership.
+    const uuidLine = String.raw`-[ \t]+[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?::[ \t]*[^<>\r\n]+)?`;
+    const match = new RegExp(String.raw`^<environment_context>\s*<current_date>\d{4}-\d{2}-\d{2}<\/current_date>\s*(?:<timezone>[^<>]+<\/timezone>\s*)?<filesystem>\s*(?:<workspace_roots>((?:\s*<root>[^<>]+<\/root>\s*)+)<\/workspace_roots>\s*)?(<permission_profile type="(?:disabled|managed)">[\s\S]*?<\/permission_profile>)\s*<\/filesystem>\s*(?:<subagents>\s*(?:(?:<agent name="[^<>"\r\n]+"\s*\/>\s*)*|${uuidLine}(?:[ \t]*\r?\n[ \t]*${uuidLine})*\s*)<\/subagents>\s*)?<\/environment_context>$`).exec(text);
+    if (!match
       || !sandboxMetadataMatchesEnvironment(canonicalSandboxMetadata(metadata), text)
       || [metadata.sandbox_mode, metadata.sandbox].some(value => (
         value !== undefined && !sandboxMetadataMatchesEnvironment(value, text)
-      ))) return false;
+      ))) return undefined;
+    // Compare the complete rendered profile against the native record in the store.
+    // Only insignificant whitespace between XML tags is normalized.
+    filesystemProfiles.push(match[2]!.replace(/>\s+</g, "><"));
+    if (match[1]) {
+      let roots: string[];
+      try { roots = [...match[1].matchAll(/<root>([^<]+)<\/root>/g)].map(root => decodeXmlText(root[1]!.trim())); }
+      catch { return undefined; }
+      if (roots.some(root => !isAbsolute(root))) return undefined;
+      workspaceRoots.push([...new Set(roots.map(pathIdentity))]);
+    }
     deltas += 1;
   }
-  return deltas > 0;
+  // A native delta may precede the first assistant response (#812). Its current-turn
+  // attribution permits verification, never authority: all repeated roots must agree
+  // with the current rollout before the store can accept this update.
+  return deltas > 0 ? { workspaceRoots, filesystemProfiles } : undefined;
 }
 
 function environmentBeforeUser(input: unknown[], userIndex: number, expectedTurnId?: string, metadata?: Record<string, unknown>): string | undefined {
@@ -571,7 +720,7 @@ function isCurrentOrParentThreadVisualizationRoot(path: string, metadata: Record
   const codexHome = resolve(configuredCodexHome || join(homedir(), ".codex"));
   const visualizationBase = pathIdentity(join(codexHome, "visualizations"));
   const rel = relative(visualizationBase, pathIdentity(path));
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
+  if (!rel || !isWithinRoot(rel)) return false;
 
   const parts = rel.split(sep);
   return parts.length === 4
@@ -660,6 +809,15 @@ function rawEnvironmentText(parsed: CodexParsedRequest): string | undefined {
     if (isNativeInstruction(item, metadata)) {
       activeUserIndex = index;
       break;
+    }
+  }
+  // A goal edit has no environment of its own. Anchor only to its proven active instruction;
+  // later environment updates still take precedence and the edit remains the task revision.
+  if (activeUserIndex >= 0 && isNativeUserGoalUpdate(record(input[activeUserIndex])!)) {
+    const turnId = typeof metadata?.turn_id === "string" ? metadata.turn_id : undefined;
+    const revisions = nativeUserRevisions(input, turnId, metadata);
+    if (turnId !== undefined && revisions.at(-1)?.revision.turnId === turnId) {
+      activeUserIndex = revisions.findLast(({ index }) => !isNativeUserGoalUpdate(record(input[index])!))?.index ?? activeUserIndex;
     }
   }
   const checkpoint = activeUserIndex < 0 ? recoverCompactionInstruction(parsed, extractChatGptTurnIdentity(parsed)) : undefined;
@@ -840,7 +998,7 @@ function uniqueAbsolutePaths(values: string[], field: string): string[] {
 
 function matchesPath(root: string, path: string): boolean {
   const rel = relative(pathIdentity(root), pathIdentity(path));
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return isWithinRoot(rel);
 }
 
 export function extractChatGptTurnEnvironment(parsed: CodexParsedRequest): ChatGptTurnEnvironment {

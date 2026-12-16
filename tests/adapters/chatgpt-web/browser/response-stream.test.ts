@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { ChatGptResponseStream } from "../../../../src/adapters/chatgpt-web/browser/response-stream";
+import { ChatGptResponseRecovery, CHATGPT_RESPONSE_RECOVERY_IDLE_MS } from "../../../../src/adapters/chatgpt-web/browser/turn-observation";
 import { responseSourceBlocksFallback } from "../../../../src/adapters/chatgpt-web/browser/response-source";
 import { replayChatGptResponseEvidence } from "../../../../src/adapters/chatgpt-web/browser/response-replay";
 import { safeDetail } from "../../../../launcher/shared/diagnostic-event.cjs";
@@ -107,12 +108,15 @@ test("automatic resume uses a fresh transport cursor and a known message snapsho
   (partial[2] as any).v.message.end_turn = false;
   (partial[2] as any).v.message.content.parts = ["Draft"];
   session.data(wire(partial)); await session.complete(true);
+  expect(source.recoveryKind()).toBe("network");
   session.emit("Network.requestWillBeSent", { frameId: "owned-frame", requestId: "resume", request: {
     method: "GET", url: "https://chatgpt.com/backend-api/f/conversation/resume" } });
   session.emit("Network.responseReceived", { requestId: "resume", response: { status: 200, mimeType: "text/event-stream" } });
   await flush();
+  expect(source.recoveryKind()).toBeUndefined();
   session.data(wire(["v1", ...frames.slice(2)]), "resume");
   await session.complete(true); // Late termination from the previous physical request is ignored.
+  expect(source.recoveryKind()).toBeUndefined();
   expect(source.result()).toMatchObject({ state: "complete", text: "Exact **answer**\n\nRepeated\n\nRepeated" });
   expect(source.snapshot()).toMatchObject({ matchedRequests: 1, resumed: 1 });
   expect(session.calls).not.toContain("Network.getResponseBody");
@@ -217,6 +221,51 @@ test("request binding recognizes one Markdown serialization layer without losing
   }
 });
 
+test("CDP subscribes on the bound request, but projects bytes only after verified SSE headers", async () => {
+  for (const status of [200, 403]) {
+    const session = new Session(), source = new ChatGptResponseStream();
+    await source.attach(page(session)); source.activate("test prompt", "current");
+    session.request("other-frame"); session.request("owned-frame", "old", "other");
+    expect(session.calls).not.toContain("Network.streamResourceContent");
+    session.request();
+    expect(session.calls.filter(c => c === "Network.streamResourceContent")).toHaveLength(1);
+    await flush();
+    session.data(wire(frames.slice(0, 2)));
+    expect(source.submissionAccepted()).toBe(false);
+    expect(source.snapshot().projection?.inputBound).toBe(false);
+    session.response(status); session.data(wire(frames.slice(2))); await session.complete(true);
+    expect(session.calls.filter(c => c === "Network.streamResourceContent")).toHaveLength(1);
+    expect(session.calls).not.toContain("Network.getResponseBody");
+    expect(source.submissionAccepted()).toBe(status === 200);
+    expect(source.result().state).toBe(status === 200 ? "complete" : "rejected");
+    await source.detach();
+  }
+});
+
+test("ambiguous send retains the first verified buffer without accepting either request", async () => {
+  const session = new Session(), source = new ChatGptResponseStream({ captureEvidence: true });
+  session.streaming = async () => ({ bufferedData: wire(frames).toString("base64") });
+  await source.attach(page(session)); source.activate("test prompt", "current");
+  session.request(); session.response(); session.request("owned-frame", "duplicate");
+  await session.complete();
+  expect(source.submissionAccepted()).toBe(false);
+  expect(source.result()).toMatchObject({ state: "rejected", reason: "response_request_ambiguous" });
+  expect(session.calls.filter(c => c === "Network.streamResourceContent")).toHaveLength(1);
+  expect(source.takeEvidence()!.summary.retained).toBeGreaterThan(0);
+  await source.detach();
+});
+
+test("evicted CDP prefix prevents replay of an otherwise complete private recording", async () => {
+  const session = new Session(), source = new ChatGptResponseStream({ captureEvidence: true });
+  await source.attach(page(session)); source.activate("test prompt", "current");
+  session.request(); session.response();
+  session.emit("Network.dataReceived", { requestId: "owned-request", dataLength: 34 });
+  await flush(); session.data(wire(frames)); await session.complete(true);
+  expect(replayChatGptResponseEvidence(source.takeEvidence()!)).toEqual({ state: "unavailable", reason: "evidence_incomplete" });
+  expect(session.calls).not.toContain("Network.getResponseBody");
+  await source.detach();
+});
+
 test("CDP preserves buffered/live chunk order and accepts application completion before fetch cancellation", async () => {
   const session = new Session(), source = new ChatGptResponseStream();
   let activate!: (value: { bufferedData: string }) => void;
@@ -245,6 +294,19 @@ test("short completed responses can use getResponseBody on the same request with
   await source.detach();
 });
 
+test("a completed response with a CDP text decoding length mismatch cannot replace missing stream bytes", async () => {
+  const session = new Session(), source = new ChatGptResponseStream();
+  session.streaming = async () => { throw Error("already completed"); };
+  await source.attach(page(session)); source.activate("test prompt", "current");
+  session.request(); session.response();
+  session.emit("Network.dataReceived", { requestId: "owned-request", dataLength: wire(frames).length - 1 });
+  await session.complete();
+  expect(session.calls.filter(c => c === "Network.getResponseBody")).toHaveLength(1);
+  expect(source.result().state).toBe("rejected");
+  expect(source.submissionAccepted()).toBe(false);
+  await source.detach();
+});
+
 test("a normally finished request recovers missed live chunks from its own body once", async () => {
   const session = new Session(), source = new ChatGptResponseStream();
   await source.attach(page(session)); source.activate("test prompt", "current");
@@ -262,7 +324,7 @@ test("completed framing plus unsupported semantics is not mislabeled as network 
   session.request(); session.response(); await flush();
   session.data(wire([...frames.slice(0, 3), { type: "unknown-control", end_turn: true }, ...frames.slice(3)]));
   await session.complete(true);
-  expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported" });
+  expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported", kind: "unsupported" });
   expect(source.snapshot()).toMatchObject({ transportFailed: true, projection: { observedDone: true, observedStreamComplete: true } });
   expect(session.calls).not.toContain("Network.getResponseBody");
   await source.detach();
@@ -282,12 +344,44 @@ test("foreign frames, old responses and unmatched prompts cannot acknowledge thi
   await source.detach();
 });
 
+test("only unresolved observation expires, with independent windows for actual progress and resume", () => {
+  const guard = new ChatGptResponseRecovery();
+  const window = CHATGPT_RESPONSE_RECOVERY_IDLE_MS;
+  const idle = { kind: "network" as const, text: "draft", running: true, traceAdvanced: false, externalProgressLive: false };
+  expect(guard.update(idle, 0)).toBeUndefined();
+  expect(guard.update(idle, window - 1)).toBeUndefined();
+  expect(guard.update({ ...idle, traceAdvanced: true }, window)).toBeUndefined();
+  expect(guard.update({ ...idle, text: "changed" }, 2 * window)).toBeUndefined();
+  expect(guard.update({ ...idle, externalProgressLive: true }, 4 * window)).toBeUndefined();
+  expect(guard.update(idle, 5 * window)).toBeUndefined();
+  expect(guard.update({ ...idle, kind: undefined }, 6 * window)).toBeUndefined();
+  expect(guard.update(idle, 10 * window)).toBeUndefined();
+  expect(guard.update(idle, 11 * window)).toBe("chatgpt_request_network_failed");
+  const handoff = { ...idle, kind: "unconfirmed" as const };
+  expect(guard.update(handoff, 12 * window)).toBeUndefined();
+  expect(guard.update(handoff, 50 * window)).toBeUndefined();
+  expect(guard.update({ ...handoff, running: false }, 51 * window)).toBeUndefined();
+  expect(guard.update({ ...handoff, running: false }, 52 * window)).toBe("chatgpt_completion_unconfirmed");
+});
+
+test("a confirmed network loss still bounds recovery when the stream observer also failed", async () => {
+  const session = new Session(), source = new ChatGptResponseStream();
+  session.streaming = async () => { throw new Error("stream observer unavailable"); };
+  await source.attach(page(session)); source.activate("test prompt"); session.request(); session.response(); await flush();
+  expect(source.recoveryKind()).toBe("unconfirmed");
+  await session.complete(true);
+  expect(source.recoveryKind()).toBe("network");
+  expect(session.calls).not.toContain("Network.getResponseBody");
+  await source.detach();
+});
+
 test("a canceled partial response is incomplete even after a server input acknowledgement", async () => {
   const session = new Session(), source = new ChatGptResponseStream();
   await source.attach(page(session)); source.activate("test prompt"); session.request(); session.response(); await flush();
   session.data(wire(frames.slice(0, 3))); await session.complete(true);
   expect(source.submissionAccepted()).toBe(true);
   expect(source.result()).toEqual({ state: "rejected", reason: "response_transport_incomplete", kind: "unavailable" });
+  expect(source.recoveryKind()).toBe("network");
   await source.detach();
 });
 
@@ -297,6 +391,110 @@ test("late events from a detached session cannot become the new page's answer", 
   await source.attach(page(other)); session.data(wire(frames)); await session.complete();
   expect(source.result()).toEqual({ state: "rejected", reason: "response_observation_rebound", kind: "unavailable" });
   expect(source.submissionAccepted()).toBe(false);
+  await source.detach();
+});
+
+test("rebind retains evidence before and after the gap without changing source completion or export-once", async () => {
+  for (const exportBeforeDetach of [false, true]) {
+    const old = new Session(), rebound = new Session(), source = new ChatGptResponseStream({ captureEvidence: true });
+    await source.attach(page(old)); source.activate("test prompt", "current");
+    old.request(); old.response(); await flush(); old.data(wire(frames.slice(0, 3)));
+    const before = source.snapshot().projection!;
+    await source.attach(page(rebound));
+    expect(source.snapshot().projection).toMatchObject({ frames: before.frames, messageCount: before.messageCount });
+    expect(source.snapshot()).toMatchObject({ observationBreakCount: 1, lastObservationBreak: {
+      reason: "rebind", pendingChunks: 0, pendingBase64Bytes: 0, activation: { status: "complete" },
+    } });
+    // The same bound request remains the only source; no synthetic request/response is sent.
+    rebound.data(wire(frames.slice(3))); await rebound.complete(true);
+    expect(source.result()).toMatchObject({ state: "complete", text: "Exact **answer**\n\nRepeated\n\nRepeated" });
+    expect(source.snapshot()).toMatchObject({ matchedRequests: 1, bodyRecoveryAttempted: false });
+    if (exportBeforeDetach) {
+      const artifact = source.takeEvidence()!;
+      expect(artifact.records).toHaveLength(frames.length);
+      expect(artifact.summary).toMatchObject({ observationGap: true, framingIncomplete: true, ended: true, replayable: false });
+      expect(JSON.stringify(artifact)).toContain("Exact **answer**");
+      expect(JSON.stringify(artifact)).not.toContain("test prompt");
+      expect(replayChatGptResponseEvidence(artifact)).toEqual({ state: "unavailable", reason: "evidence_incomplete" });
+      expect(source.takeEvidence()).toBeUndefined();
+      await source.attach(page(new Session()));
+      expect(source.takeEvidence()).toBeUndefined();
+    }
+    await source.detach();
+    expect(source.takeEvidence()).toBeUndefined();
+    expect(source.snapshot().projection?.evidence?.retained).toBe(0);
+  }
+});
+
+test.each(["connect", "frame", "enable"])("failed rebind attach preserves existing evidence until final detach: %s", async stage => {
+  const old = new Session(), source = new ChatGptResponseStream({ captureEvidence: true });
+  await source.attach(page(old)); source.activate("test prompt", "current");
+  old.request(); old.response(); await flush(); old.data(wire(frames.slice(0, 3)));
+  const broken = new Session(), send = broken.send.bind(broken);
+  broken.send = async (method, params) => {
+    if (method === (stage === "frame" ? "Page.getFrameTree" : "Network.enable")) throw Error("SECRET_ATTACH_FAILURE");
+    return send(method, params);
+  };
+  const target = page(broken);
+  if (stage === "connect") target.context = () => ({ newCDPSession: async () => { throw Error("SECRET_CONNECT"); } });
+  await source.attach(target);
+  old.data(wire(frames.slice(3))); await old.complete(true);
+  expect(source.result()).toEqual({ state: "rejected", reason: "response_observation_rebound", kind: "unavailable" });
+  expect(source.snapshot()).toMatchObject({ observationBreakCount: 2,
+    lastObservationBreak: { reason: "attach_failed", activation: { status: "complete" } },
+    projection: { frames: 3 }, transportFailed: false });
+  const artifact = source.takeEvidence()!;
+  expect(artifact.records).toHaveLength(3);
+  expect(artifact.summary).toMatchObject({ observationGap: true, replayable: false });
+  expect(JSON.stringify(artifact)).toContain("Exact **answer**");
+  expect(JSON.stringify(artifact)).not.toContain("SECRET");
+  expect(source.takeEvidence()).toBeUndefined();
+  await source.detach(); expect(source.takeEvidence()).toBeUndefined();
+});
+
+test("pending activation at rebind records only safe counts and fences late old-generation buffers and events", async () => {
+  for (const captureEvidence of [false, true]) {
+    const old = new Session(), rebound = new Session(), source = new ChatGptResponseStream({ captureEvidence });
+    let activate!: (value: { bufferedData: string }) => void;
+    old.streaming = () => new Promise(resolve => { activate = resolve; });
+    await source.attach(page(old)); source.activate("test prompt", "current"); old.request(); old.response();
+    const pending = Buffer.from('data: {"private":"SECRET_PENDING"}\n\n');
+    old.data(pending); old.data(pending);
+    await source.attach(page(rebound));
+    const expected = { reason: "rebind", pendingChunks: 2, pendingBase64Bytes: 2 * pending.toString("base64").length,
+      activation: { status: "pending" } } as const;
+    expect(source.snapshot().lastObservationBreak).toEqual(expected);
+    expect((safeDetail(source.snapshot()) as any).lastObservationBreak).toEqual(expected);
+    activate({ bufferedData: wire(frames).toString("base64") }); await flush();
+    old.data(wire(frames)); old.request("owned-frame", "late-request"); old.response(); await old.complete(true);
+    expect(source.snapshot()).toMatchObject({ matchedRequests: 1, accepted: false, transportFailed: false,
+      projection: { frames: 0, messageCount: 0 }, lastObservationBreak: expected });
+    expect(source.result()).toEqual({ state: "rejected", reason: "response_observation_rebound", kind: "unavailable" });
+    const artifact = source.takeEvidence();
+    if (captureEvidence) {
+      expect(artifact?.records).toEqual([]);
+      expect(artifact?.summary).toMatchObject({ observationGap: true, replayable: false });
+      expect(JSON.stringify(artifact)).not.toContain("SECRET");
+      expect(JSON.stringify(artifact)).not.toContain(pending.toString("base64"));
+    } else expect(artifact).toBeUndefined();
+    expect(JSON.stringify(source.snapshot())).not.toContain("SECRET");
+    await source.detach(); expect(source.takeEvidence()).toBeUndefined();
+  }
+});
+
+test("visibility revocation after rebind still removes the pre-gap public body", async () => {
+  const old = new Session(), rebound = new Session(), source = new ChatGptResponseStream({ captureEvidence: true });
+  await source.attach(page(old)); source.activate("test prompt", "current");
+  old.request(); old.response(); await flush(); old.data(wire(frames.slice(0, 3)));
+  await source.attach(page(rebound));
+  rebound.data(wire([{ p: "/message/metadata/is_visually_hidden_from_conversation", o: "replace", v: true }, ...frames.slice(3)]));
+  await rebound.complete(true);
+  const artifact = source.takeEvidence()!;
+  expect(artifact.summary).toMatchObject({ observationGap: true, replayable: false });
+  expect(artifact.summary.withheld).toBeGreaterThan(0);
+  expect(JSON.stringify(artifact)).not.toContain("Exact **answer**");
+  expect(JSON.stringify(artifact)).not.toContain("test prompt");
+  expect(source.snapshot().projection?.candidateAudit.candidates.at(-1)?.hidden).toBe(true);
   await source.detach();
 });
 
@@ -404,3 +602,23 @@ test("a hung stream activation is bounded and a late activation cannot replay th
     expect(artifact.summary.events).toBe(frames.length);
   } finally { await source.detach(); }
 }, 5000);
+
+test("upstream 1037: only an owned last-user size rejection survives fetch cancellation", async () => {
+  const rejection = { error_code: "input_too_large", error_reason: "last_user_message", error: "PRIVATE service text" };
+  for (const event of [rejection, { ...rejection, error_reason: "conversation" }, { ...rejection, error: "" }, { v: rejection }]) {
+    const session = new Session(), source = new ChatGptResponseStream();
+    await source.attach(page(session));
+    source.activate("test prompt", "current");
+    session.request(); session.response(); await flush();
+    session.data(wire([rejection]), "foreign");
+    expect(source.result()).not.toMatchObject({ reason: "response_input_too_large" });
+    session.data(wire([event]));
+    await session.complete(true);
+    if (event === rejection) {
+      expect(source.result()).toMatchObject({ state: "rejected", reason: "response_input_too_large" });
+      expect(responseSourceBlocksFallback(source.result())).toBeTrue();
+    } else expect(source.result()).not.toMatchObject({ reason: "response_input_too_large" });
+    expect(JSON.stringify(source.snapshot())).not.toContain("PRIVATE service text");
+    await source.detach();
+  }
+});

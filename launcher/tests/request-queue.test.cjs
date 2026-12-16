@@ -26,6 +26,51 @@ async function fixture(t, options = {}) {
   };
 }
 
+test("failed queue replacement preserves old receipts, pauses and removes only its own temporary", async t => {
+  const f = await fixture(t);
+  await f.add("before_lock");
+  const previous = await fs.readFile(f.queue.file, "utf8");
+  const other = path.join(f.root, "request-queue.json.other.tmp");
+  await fs.writeFile(other, "unrelated", { flag: "wx" });
+  const rename = t.mock.method(fs, "rename", async () => { throw Object.assign(new Error("disk error"), { code: "EIO" }); });
+  try { await assert.rejects(f.add("failed_write"), { code: "EIO" }); }
+  finally { rename.mock.restore(); }
+  assert.equal(f.queue.dirty, true);
+  assert.ok(f.queue.snapshot().pauseReasons.includes("browser_unavailable"));
+  assert.equal(await fs.readFile(f.queue.file, "utf8"), previous);
+  assert.deepEqual((await fs.readdir(f.root)).sort(), [path.basename(f.queue.file), path.basename(other)]);
+  await f.queue.persist();
+  assert.equal(f.queue.dirty, false);
+  assert.ok(JSON.parse(await fs.readFile(f.queue.file, "utf8")).pauseReasons.includes("browser_unavailable"));
+});
+
+test("exclusive-open collision leaves the non-owned file intact", async t => {
+  const f = await fixture(t), open = fs.open;
+  let occupied;
+  const mock = t.mock.method(fs, "open", async (file, ...args) => {
+    occupied = file;
+    await fs.writeFile(file, "existing", { flag: "wx" });
+    return open(file, ...args);
+  });
+  try { await assert.rejects(f.add("collision"), { code: "EEXIST" }); }
+  finally { mock.mock.restore(); }
+  assert.equal(await fs.readFile(occupied, "utf8"), "existing");
+});
+
+test("Windows lock release retries only the same queue rename", { skip: process.platform !== "win32" }, async t => {
+  const f = await fixture(t), rename = fs.rename, attempts = [];
+  const mock = t.mock.method(fs, "rename", async (from, to) => {
+    attempts.push([from, to]);
+    if (attempts.length === 1) throw Object.assign(new Error("locked"), { code: "EBUSY" });
+    return rename(from, to);
+  });
+  try { await f.add("locked"); } finally { mock.mock.restore(); }
+  assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+  assert.equal(f.queue.snapshot().pausedReason, null);
+  assert.equal(JSON.parse(await fs.readFile(f.queue.file, "utf8")).records.length, 1);
+  assert.deepEqual(await fs.readdir(f.root), [path.basename(f.queue.file)]);
+});
+
 test("shutdown rejects new admission but permits physical settlement and retryable closure", async t => {
   const f = await fixture(t), active = await f.add("shutdown_active");
   f.resources.add("trace_shutdown_active");
@@ -249,13 +294,13 @@ test("rate-limit pauses persist across restart and require explicit recovery", a
   await f.restart();
   assert.deepEqual(f.queue.snapshot().pauseReasons, ["account_rate_limited"]);
   const waiting = await f.add("retry_new_request");
-  assert.equal(waiting.record.state, "failed");
+  assert.equal(waiting.record.state, "queued");
   assert.equal(waiting.record.reason, "queue_blocked_account_rate_limited");
   assert.deepEqual(waiting.record.blockedBy, { reason: "account_rate_limited", requestId: first.ticket.id });
   await assert.rejects(f.queue.control("resume"), /reconcile/);
   await f.queue.control("recover", undefined, f.queue.snapshot().recoveryToken);
-  assert.equal((await f.queue.request("poll", waiting.ticket)).record.state, "failed");
-  assert.equal((await f.add("after_recovery")).record.state, "preparing");
+  assert.equal((await f.queue.request("poll", waiting.ticket)).record.state, "preparing");
+  assert.equal((await f.add("after_recovery")).record.state, "queued");
   assert.equal(f.queue.query({ state: "ended" }).items[0].reason, "rate_limit_exceeded");
 });
 
@@ -276,7 +321,8 @@ test("expired blocking receipts retain bounded evidence across restart, without 
   assert.equal((await f.add("check_still_blocked")).record.reason, "queue_blocked_send_outcome_unknown");
   await f.queue.control("recover", undefined, f.queue.snapshot().recoveryToken);
   assert.equal(f.queue.snapshot().pauseSources.length, 0);
-  assert.equal((await f.add("new_after_recovery")).record.state, "preparing");
+  assert.equal(f.queue.snapshot().active, 1); // the still-owned unsent waiter resumes, not the old failed send
+  assert.equal((await f.add("new_after_recovery")).record.state, "queued");
 });
 
 test("old receipt files migrate blocking evidence before their records expire", async t => {
@@ -330,6 +376,6 @@ test("restart during an unacknowledged send pauses dispatch without replaying th
   assert.equal((await f.add("after_restart")).record.reason, "queue_blocked_send_outcome_unknown");
   await assert.rejects(f.queue.request("enqueue", first.input), /receipt/);
   await f.queue.control("recover", undefined, f.queue.snapshot().recoveryToken);
-  assert.equal(f.queue.snapshot().active, 0);
-  assert.equal((await f.add("after_recovery")).record.state, "preparing");
+  assert.equal(f.queue.snapshot().active, 1); // only after_restart, never the unacknowledged old request
+  assert.equal((await f.add("after_recovery")).record.state, "queued");
 });

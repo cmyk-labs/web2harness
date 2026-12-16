@@ -92,13 +92,15 @@ async function fixture(replies: Reply[], language: "en" | "zh-CN" = "en", { repo
         if (turn.conversationKey) retained.add(turn.conversationKey);
       }
       const prepared = await (reportReuse ? reused ? turn.prepareResume! : turn.prepare : turn.prepareResume ?? turn.prepare)();
-      prompts.push(prepared.text);
-      stageCounts.push(prepared.stages?.length ?? 0);
-      envelopes.push(JSON.parse(prepared.contextFile?.text ?? prepared.text.split("<codex_context_json>\n")[1]!.split("\n</codex_context_json>")[0]!));
+      // A new conversation carries its complete prompt in the last leading message.
+      const body = prepared.opening ? prepared.stages!.at(-1)! : prepared.text;
+      prompts.push(body);
+      stageCounts.push((prepared.stages?.length ?? 0) - (prepared.opening ? 1 : 0));
+      envelopes.push(JSON.parse(prepared.contextFile?.text ?? body.split("<codex_context_json>\n")[1]!.split("\n</codex_context_json>")[0]!));
       const next = replies.shift();
       if (next === undefined) throw new Error("Unexpected browser submission");
       turn.onSendActivated?.(); turn.onSubmitted?.();
-      const answer = typeof next === "function" ? await next(turn, prepared.text) : next;
+      const answer = typeof next === "function" ? await next(turn, body) : next;
       turn.onTextDelta(answer);
       return answer;
     },

@@ -8,7 +8,7 @@ test("model history distinguishes stale aria/header observations, remounts, dedu
   let observations = 0;
   const firstControl = crypto.randomUUID(), nextControl = crypto.randomUUID();
   const menu = {
-    menu: { getByRole: () => ({ evaluateAll: async () => ({ count: 1, checked: true }) }) },
+    menu: { getByRole: () => ({ count: async () => 1, evaluateAll: async () => ({ count: 1, checked: true }) }) },
     slider: { evaluateAll: async () => {
       observations++;
       return { min: "0", max: "4", value: "3", controlId: observations < 4 ? firstControl : nextControl,
@@ -39,7 +39,7 @@ test.each(["valid", "radio", "slider", "stale", "unknown", "read-error"])("model
   });
   const readError = new Error("PRIVATE page data");
   const menu = {
-    menu: { getByRole: () => ({ evaluateAll: async () => ({ count: 1, checked: scenario !== "radio" }) }) },
+    menu: { getByRole: () => ({ count: async () => 1, evaluateAll: async () => ({ count: 1, checked: scenario !== "radio" }) }) },
     slider: { evaluateAll: async () => {
       if (scenario === "read-error") throw readError;
       return { min: "0", max: "4", value: scenario === "slider" ? "2" : "3",
@@ -69,7 +69,7 @@ test.each(["valid", "radio", "slider", "stale", "unknown", "read-error"])("model
 test("bounded model diagnostics do not hide a conflicting description beyond the sample", async () => {
   const records: DiagnosticRecord[] = [];
   const log = spyOn(console, "error").mockImplementation(line => { const row = parseDiagnosticLine(String(line)); if (row) records.push(row); });
-  const menu = { menu: { getByRole: () => ({ evaluateAll: async () => ({ count: 1, checked: true }) }) },
+  const menu = { menu: { getByRole: () => ({ count: async () => 1, evaluateAll: async () => ({ count: 1, checked: true }) }) },
     slider: { evaluateAll: async () => ({ min: "0", max: "4", value: "3",
       descriptions: [...Array(20).fill("6 Extra High, PRIVATE"), "5.6 Extra High, PRIVATE"] }) } };
   try {
@@ -84,7 +84,7 @@ test("bounded model diagnostics do not hide a conflicting description beyond the
 
 test("unknown effort is diagnosed separately and private model evidence never enters error JSON", async () => {
   for (const text of ["PRIVATE unknown control", "6 Sol Unknown, PRIVATE"]) {
-    const menu = { menu: { getByRole: () => ({ evaluateAll: async () => ({ count: 1, checked: true }) }) },
+    const menu = { menu: { getByRole: () => ({ count: async () => 1, evaluateAll: async () => ({ count: 1, checked: true }) }) },
       slider: { evaluateAll: async () => ({ min: "0", max: "4", value: "3", descriptions: [text],
         descriptionEvidence: [{ source: "aria", index: 0, present: true, connected: true, visible: true,
           inMenu: true, textChars: text.length, text, truncated: false, reference: "PRIVATE_REF" }] }) } };
@@ -102,7 +102,7 @@ test("unknown effort is diagnosed separately and private model evidence never en
 
 test("a disappeared final snapshot preserves the prior readable sample with its own observation number", async () => {
   let reads = 0;
-  const menu = { menu: { getByRole: () => ({ evaluateAll: async () => ({ count: 1, checked: true }) }) },
+  const menu = { menu: { getByRole: () => ({ count: async () => 1, evaluateAll: async () => ({ count: 1, checked: true }) }) },
     slider: { evaluateAll: async () => ++reads === 1
       ? { min: "0", max: "4", value: "3", descriptions: ["UNKNOWN_PRIVATE"], descriptionEvidence: [] } : undefined } };
   const error = await assertChatGptModelFamily(menu as never, "6", "xhigh", 3, 70).catch(error => error);
@@ -121,6 +121,7 @@ test("model selection recognizes Latest in the launcher languages without accept
       getByRole: (_role: string, options: { name: RegExp }) => ({
         count: async () => options.name.test(label) ? 1 : 0,
         getAttribute: async () => "true",
+        isEnabled: async () => true,
         waitFor: async () => { throw new Error("Requested family is absent"); },
       }),
       locator: () => ({ count: async () => 1, getAttribute: async () => "true" }),
@@ -162,6 +163,23 @@ test("family confirmation rejects a stale effort and accepts identical split-hea
   expect(chatGptModelFamilyMatches(["5.6 Sol 6 Pro"], "5.6", "max")).toBe(false);
   expect(chatGptModelFamilyMatches(["6 Astra 5.6 Pro"], "6", "max")).toBe(false);
   expect(chatGptModelFamilyMatches(["６ Sol\u200b High，3 of 5."], "6", "high")).toBe(true);
+});
+
+test("an identical bare version repeated by the explicit picker header preserves exact effort verification", () => {
+  // Retained DEV failure: aria "6 Instant，第 1 项，共 5 项。", header "6 6 Instant".
+  expect(chatGptModelFamilyMatches(["6 Instant，第 1 项，共 5 项。", "6 6 Instant"], "6", "low")).toBe(true);
+  for (const [label, effort] of [["Instant", "low"], ["High", "high"], ["极高", "xhigh"], ["Pro", "max"]] as const) {
+    for (const family of ["6", "5.6"] as const) {
+      expect(chatGptModelFamilyMatches([`${family} ${family} ${label}`], family, effort)).toBe(true);
+      expect(chatGptModelFamilyMatches([`GPT-${family} GPT-${family} ${label}`], family, effort)).toBe(true);
+      expect(chatGptModelFamilyMatches([`${family} ${family} ${label}`], family, "medium")).toBe(false);
+    }
+  }
+  for (const description of ["6 6.1 Instant", "6.1 6 Instant", "6 5.6 Instant", "5.6 6 Instant",
+    "6 6 6 Instant", "6 6 Unknown", "6 Sol 6 Astra Instant", "6 6 Instant extra"]) {
+    expect(chatGptModelFamilyMatches(["6 Instant", description], "6", "low")).toBe(false);
+  }
+  expect(chatGptModelFamilyMatches(["6 Instant", "6 6 High"], "6", "low")).toBe(false);
 });
 
 test("the retained Simplified Chinese Extra High descriptions verify the exact requested family and effort", () => {

@@ -21,6 +21,26 @@ test.skipIf(!process.env.LAUNCHER_TEST_ELECTRON)("finishing another Electron tab
     const page = app.context().pages().find(page => page.url().endsWith("#first"))!;
     expect(page).toBeDefined();
     const dimensions = () => page.evaluate(() => [innerWidth, innerHeight]);
+    // Exercise both production beginTurn paths with the native input shield
+    // already active. Chromium can mask blur under CDP, so check focus calls too.
+    await app.evaluate(() => (globalThis as any).viewportFixture.selectTab("first"));
+    await page.waitForTimeout(200);
+    await page.getByRole("button", { name: "Models", exact: true }).dispatchEvent("click");
+    const counts = await app.evaluate(async () => {
+      const host = (globalThis as any).viewportFixture;
+      const before = host.focusRequests;
+      const created = await host.beginTurn("new", true, process.pid, "parallel");
+      const afterCreate = host.focusRequests;
+      const tab = host.turnTabs.get(created.tabId);
+      tab.status = "ready";
+      const reused = await host.beginTurn("resume", true, process.pid, "parallel", undefined, true);
+      const afterReuse = host.focusRequests;
+      host.removeTurnTab(tab, true);
+      return { create: afterCreate - before, reuse: afterReuse - afterCreate,
+        reused: reused.reused, selected: host.selectedTabId, protected: host.inputGuard.visible };
+    });
+    expect(await page.getByRole("menu").isVisible()).toBe(true);
+    expect(counts).toEqual({ create: 0, reuse: 0, reused: true, selected: "first", protected: true });
     // Include the launcher's user zoom: native and emulated dimensions must agree in CSS pixels.
     for (const zoom of [1, 1.25]) {
       await app.evaluate((_, zoom) => {

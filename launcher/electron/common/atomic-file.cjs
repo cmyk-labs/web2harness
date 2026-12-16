@@ -9,6 +9,29 @@ function waitSync(milliseconds) {
   Atomics.wait(waitCell, 0, 0, milliseconds);
 }
 
+function renameDelay(error, platform, attempt) {
+  if (platform === "win32" && ["EBUSY", "EPERM", "EACCES"].includes(error?.code)) {
+    return WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
+  }
+}
+
+async function renameAtomicFileAsync(source, destination, {
+  platform = process.platform,
+  rename = fs.promises.rename,
+  wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
+} = {}) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(source, destination);
+      return;
+    } catch (error) {
+      const delay = renameDelay(error, platform, attempt);
+      if (delay === undefined) throw error;
+      await wait(delay);
+    }
+  }
+}
+
 function renameAtomicFile(
   source,
   destination,
@@ -23,10 +46,8 @@ function renameAtomicFile(
       rename(source, destination);
       return;
     } catch (error) {
-      const transientWindowsError = platform === "win32"
-        && ["EBUSY", "EPERM", "EACCES"].includes(error?.code);
-      const delay = WINDOWS_RENAME_RETRY_DELAYS_MS[attempt];
-      if (!transientWindowsError || delay === undefined) throw error;
+      const delay = renameDelay(error, platform, attempt);
+      if (delay === undefined) throw error;
       wait(delay);
     }
   }
@@ -51,5 +72,6 @@ function writePrivateFileAtomic(filePath, content, { mode = 0o600, protectDirect
 module.exports = {
   WINDOWS_RENAME_RETRY_DELAYS_MS,
   renameAtomicFile,
+  renameAtomicFileAsync,
   writePrivateFileAtomic,
 };

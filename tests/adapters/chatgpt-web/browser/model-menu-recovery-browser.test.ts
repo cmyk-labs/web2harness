@@ -1,5 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
-import { chromium, type Page } from "playwright-core";
+import assert from "node:assert/strict";
+import type { Page } from "playwright-core";
+import { domChromium as chromium } from "../../../fixtures/dom-browser";
 import * as session from "../../../../src/browser/session";
 import { ChatGptBrowserWorker } from "../../../../src/adapters/chatgpt-web/browser/browser-worker";
 import { ChatGptModelMenuRecovery } from "../../../../src/adapters/chatgpt-web/browser/model-menu-recovery";
@@ -38,6 +40,47 @@ async function fixture(page: Page, fault: "once" | "twice" | "locked" | "unsuppo
     </script>`);
 }
 
+for (const gap of ["after-slider-visible", "before-family-read"] as const)
+test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)(`picker closes ${gap} during selection of an unsent draft`, async () => {
+  const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
+  const select = modelSelection.selectChatGptModelFamily;
+  const family = spyOn(modelSelection, "selectChatGptModelFamily");
+  const read = session.readChatGptEffortSnapshot;
+  const snapshot = spyOn(session, "readChatGptEffortSnapshot").mockImplementation((container, _timeout, signal) => read(container, 750, signal));
+  try {
+    const page = await browser.newPage();
+    await fixture(page, "none");
+    let injected = false;
+    const dismiss = async () => {
+      if (injected) return;
+      injected = true;
+      await page.keyboard.press("Escape");
+      // The web picker unmounts on close. A hidden radio is still accessible
+      // to the family reader, which intentionally includes collapsed rows.
+      await page.evaluate(() => {
+        const menu = document.querySelector("#picker")!;
+        menu.remove();
+        document.querySelector("button")!.addEventListener("click", () => document.body.append(menu), { capture: true, once: true });
+      });
+      expect(await page.getByRole("menu").count()).toBe(0);
+    };
+    family.mockImplementation(async (...args) => {
+      if (gap === "before-family-read") await dismiss();
+      return select(...args);
+    });
+    const worker = Object.create(ChatGptBrowserWorker.prototype) as any;
+    const result = await worker.selectModelAndEffort(page, "gpt-5.6-sol", "high", {
+      localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: true,
+    }, async (checkpoint: string) => {
+      if (gap === "after-slider-visible" && checkpoint === "effort-slider-visible") await dismiss();
+    }, false, "6");
+    expect(injected).toBeTrue();
+    expect(result).toMatchObject({ modelFamily: "6", effort: "high", selection: { label: "High" } });
+    expect(await page.evaluate(() => (window as any).fixture)).toEqual({ opens: 2, arrows: 0, submissions: 0 });
+    expect(await page.locator("#prompt-textarea").innerText()).toBe("Draft");
+  } finally { family.mockRestore(); snapshot.mockRestore(); await browser.close(); }
+}, 30_000);
+
 for (const fault of ["once", "twice", "locked", "unsupported"] as const)
 test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)(`worker model selection handles ${fault} without downgrading or sending`, async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
@@ -52,8 +95,9 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)(`worker model selection handl
       localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: true,
     }, undefined, false, "6");
     if (fault === "once") expect(await result).toMatchObject({ modelFamily: "6", effort: "high", selection: { label: "High" } });
-    else if (fault === "twice") await expect(result).rejects.toMatchObject({ name: "TimeoutError" });
-    else await expect(result).rejects.toMatchObject({ retryable: false });
+    // Bun #45629: pending promise matchers can starve Playwright's pipe callbacks.
+    else if (fault === "twice") await assert.rejects(result, { code: "model_version_unavailable", retryable: false });
+    else await assert.rejects(result, { retryable: false });
     expect(await page.evaluate(() => (window as any).fixture)).toEqual({ opens: ["once", "twice"].includes(fault) ? 2 : 1, arrows: 0, submissions: 0 });
     expect(await page.locator('#prompt-textarea').innerText()).toBe("Draft");
   } finally { snapshot.mockRestore(); await browser.close(); }
@@ -81,9 +125,9 @@ test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("preflight rejects a real eff
   try {
     const page = await browser.newPage(); await fixture(page, "mismatch");
     const worker = Object.create(ChatGptBrowserWorker.prototype) as any;
-    await expect(worker.assertSelectedEffort(page, {
+    await assert.rejects(worker.assertSelectedEffort(page, {
       selection: { url: page.url(), label: "High" }, modelFamily: "6", effort: "high", uiEffortIndex: 2,
-    })).rejects.toMatchObject({ retryable: false });
+    }), { retryable: false });
     expect(await page.evaluate(() => (window as any).fixture)).toEqual({ opens: 1, arrows: 0, submissions: 0 });
   } finally { await browser.close(); }
 }, 30_000);

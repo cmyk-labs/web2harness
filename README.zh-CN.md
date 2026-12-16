@@ -5,9 +5,9 @@
 **Web2Harness** — 在 Codex 中使用 ChatGPT 网页版模型，包括账号有权使用的 Pro，支持原生工具调用、任务上下文、流式响应和图片输入。可选实验性三倍上下文预算。使用网页模型时，将遵循 ChatGPT 的网页端限制，且不会消耗 Codex 的配额。默认采用原生工具模式，无需 MCP 连接器或隧道。
 
 <p align="center">
-  <a href="https://github.com/cmyk-labs/web2harness/releases/download/v2.5.7/web2harness-2.5.7-win-x64.exe"><img src="assets/readme/download-windows.svg" width="224" height="64" alt="Windows · x64 · 最新正式版"></a>&nbsp;
-  <a href="https://github.com/cmyk-labs/web2harness/releases/download/v2.5.7/web2harness-2.5.7-mac-arm64.dmg"><img src="assets/readme/download-macos.svg" width="224" height="64" alt="macOS · Apple silicon · 最新正式版"></a>&nbsp;
-  <a href="https://github.com/cmyk-labs/web2harness/releases/download/v2.5.7/web2harness-2.5.7-linux-x64.AppImage"><img src="assets/readme/download-linux.svg" width="224" height="64" alt="Linux · x64 · 最新正式版"></a>
+  <a href="https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-win-x64.exe"><img src="assets/readme/download-windows.svg" width="224" height="64" alt="Windows · x64 · 最新正式版"></a>&nbsp;
+  <a href="https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-mac-arm64.dmg"><img src="assets/readme/download-macos.svg" width="224" height="64" alt="macOS · Apple silicon · 最新正式版"></a>&nbsp;
+  <a href="https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-linux-x64.AppImage"><img src="assets/readme/download-linux.svg" width="224" height="64" alt="Linux · x64 · 最新正式版"></a>
 </p>
 
 <p align="center">
@@ -30,13 +30,13 @@
 | Web 模型与思考强度 | 在原有 Codex 模型之外增加账号可用的 Web 模型，包括账号有权使用的 Pro，并提供各模型支持的强度选项。 |
 | 工具执行 | 原生模式保留 Codex Code Mode 与带命名空间的自定义工具，由 Codex 执行当前任务允许的文件读取、代码修改和命令。 |
 | 连续对话 | 同一任务的工具往返和后续追问可复用符合条件的网页会话，减少重复发送上下文。 |
-| 聊天历史与任务上下文 | 将任务历史与工具结果传给网页模型。新配置默认临时聊天，并按模型和账号能力采用标准上下文预算；可选实验性三倍预算，在支持的路由上延后自动压缩。 |
+| 聊天历史与任务上下文 | 新配置默认使用临时聊天。自动 Sol/Pro 路由默认采用网页安全预算并开启上下文文件兜底，可选标准预算或实验性三倍预算。Luna 与手动路由使用标准预算。 |
 | 流式响应 | 支持向 Codex 返回流式响应。原生工具模式会在网页回答结束并完成解析校验后，再返回正文与工具调用。 |
-| 图片与附件 | 自动交互传递任务图片，并将客户端内联提供的 PDF、UTF-8 文本或源码作为真实附件发送；可选实验功能将较大上下文或所选技能作为文本附件发送。 |
+| 图片与附件 | 自动交互可发送图片、PDF、UTF-8 文本和源码。超出单条消息容量的上下文优先分段发送并逐段确认，无法分段时按设置使用文件兜底。所选技能也可作为文本附件发送。 |
 | 模型切换与子代理 | 在任务中切换原生与 Web 模型，并按所选兼容协议委派子代理任务。 |
 | 桌面管理 | 在应用内完成登录、模式配置、连接检查、运行诊断和安全日志导出。 |
 
-**2.2.0 更新：**优化窗口尺寸与登录恢复，新增浏览器输入保护及确认后手动解除、可配置运行参数和原生工具上下文恢复。支持的自动模式默认启用上下文文件传输与标准预算；升级时保留明确标为用户选择的上下文偏好。同步改进错误处理、工具控制、响应终态、配置持久化和更新进程启动检查。验收范围与已知限制见[版本更新记录](#release-history)及[发布说明](.github/release-notes.md)。
+**2.2.0 更新：**优化窗口尺寸与登录恢复，新增浏览器输入保护及确认后手动解除、可配置运行参数和原生工具上下文恢复。2.2.0 当时为支持的自动模式引入了标准预算和上下文文件传输。升级时保留用户明确选择的偏好。同步改进错误处理、工具控制、响应终态、配置持久化和更新进程启动检查。验收范围与已知限制见[版本更新记录](#release-history)及[发布说明](.github/release-notes.md)。
 
 可用模型与档位取决于登录账号和浏览器检查结果。详见[配置与模型参考](docs/reference.zh-CN.md)；应用不会放宽账号限制或解锁未开放的模型。
 
@@ -90,7 +90,7 @@
 
 ## 快速开始
 
-准备本机可用的 Codex，以及能够登录的 ChatGPT 账号。顶部按钮进入[最新正式版发布页](https://github.com/cmyk-labs/web2harness/releases/latest)，按平台选择 Windows x64、macOS Apple silicon/Intel 或 Linux x64/arm64 的安装包，一个匹配的安装包即可。版本、校验和与验收说明以发布页实际附件为准；已安装应用可通过检查更新获取可用的新版本。安装方式与平台要求见[使用手册](docs/user-guide.zh-CN.md)，已有源码目录也可按下方[源码运行](#development)启动。
+准备好本机可用的 Codex 和能登录的 ChatGPT 账号。顶部按钮直接下载 Windows x64、macOS Apple silicon 或 Linux x64 安装包。macOS Intel、Linux arm64 及其他下载项见 [v2.6.0 发布页](https://github.com/cmyk-labs/web2harness/releases/tag/v2.6.0)。下载后可用 [SHA-256 校验和](https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/checksums.txt) 核对文件。已安装的应用可在「关于」中检查更新。安装方式与平台要求见[使用手册](docs/user-guide.zh-CN.md)，也可从[源码运行](#development)。
 
 1. **启动 Web2Harness**。使用与你的平台、架构匹配的安装包，或从源码启动。未激活时先打开「产品授权」，其他页面仍可浏览。输入发行方提供的本机授权码后启用受保护操作，首次语言选择在激活后进行；从 1.x 升级也需要激活，详见[授权说明](docs/licensing.zh-CN.md)。
 2. **完成浏览器登录**。打开「连接与模型」，在应用浏览器中登录 ChatGPT，运行「检查连接」。
@@ -137,7 +137,7 @@ bun run dev:launcher
 ## 常见问题
 
 - **使用网页模型会消耗 Codex 配额吗**？使用网页模型时，将遵循 ChatGPT 的网页端限制，且不会消耗 Codex 的配额。原生 Codex 模型请求仍适用其原有配额规则。
-- **实验性三倍预算会增加网页模型的实际容量吗**？开启**超长上下文用文件发送**后，它会将支持的自动 Sol/Pro 路由的声明上下文窗口和自动压缩阈值扩大至三倍，但不保证网页模型能完整利用全部内容，也不会放宽账号限制。文件传输是独立机制：超过 32 KiB（32,768 个 UTF-8 字节）的上下文作为 TXT 附件发送，这个阈值不随预算变化。详见[上下文预算与文件传输](docs/reference.zh-CN.md#context-files)。
+- **实验性三倍预算会增加网页模型的实际容量吗？** 支持的自动 Sol/Pro 路由开启文件兜底后，可将标准目录窗口和压缩阈值扩大至三倍。账号限制和内容召回仍取决于网页模型。上下文放得进单条消息时直接内联发送。编码后超过 32 KiB 仍可内联或分段发送。只有两种方式都不可行且已开启兜底时，才会作为 TXT 附件发送。详见[上下文预算与文件传输](docs/reference.zh-CN.md#context-files)。
 - **原有 Codex 模型还能用吗**？可以，Web 模型是新增入口。应用管理路由期间，原生请求也经过本地服务；需要停用应用时，先按[使用手册](docs/user-guide.zh-CN.md)移除集成。
 - **保存到历史就一定复用同一个网页聊天吗**？两者独立。保存历史决定 ChatGPT 是否保留记录；会话复用还取决于模式、任务归属和上下文连续性。
 - **为什么模型与强度选项和别人不同**？目录根据账号能力生成；上下文预算不同的 Instant 和 Thinking 可能分开显示。准确映射见[配置与模型参考](docs/reference.zh-CN.md)。
@@ -150,7 +150,7 @@ bun run dev:launcher
 
 | 版本 | 日期 | 更新内容 |
 | --- | --- | --- |
-| 2.5.7 | 2026-10-27 | 加快安装与升级：安装不再逐个哈希运行时文件，运行时依赖打包后只有几百个文件，快捷方式只迁移一次。新增分阶段退出与强制退出，关闭后守护进程及时结束，原生压缩后保留目标与委派任务，Pro 回答在流式交接后转由页面校验，容忍展示类及未知响应事件，补全缺失的工具命名空间，并修复依赖安全公告。 |
+| 2.6.0 | 2026-12-17 | 大段上下文可分段发送并逐段确认，原生压缩保留任务目标与委派信息。支持集中应用上下文和会话设置、查看退出进度及强制退出。优化安装升级、模型菜单恢复、目录刷新和工具交付。 |
 | 2.5.6 | 2026-10-22 | 补齐中文推理档位识别，授权无效时开放配置并保留执行限制，明确启动开关命名，修复隐藏附件控件识别及已知元数据删除帧兼容。独立主会话三子任务70次请求全部交付；配置一致性及数组补丁边界审查问题仍为已知限制。 |
 | 2.5.5 | 2026-10-22 | 改进发送兜底、严格模型菜单恢复、响应与工具交付诊断、队列重连和单页面故障隔离；新增可选MCP v2宿主提交身份，升级Electron。已执行认证Native Tools、MCP／Zero Risk及独立主会话三子任务验收；历史未知根因与人工安装验收缺口保留。 |
 | 2.5.4 | 2026-10-22 | 修复成功完成时公开进度尾段丢失；串联首次中断、请求、队列尝试和辅助进程，保留模型状态历史及有界故障上下文并纳入诊断导出。保持Codex工具、权限和等待行为；历史连接重置与模型校验失败根因仍未证实。 |

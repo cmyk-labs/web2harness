@@ -1,7 +1,8 @@
 import { PREFIX, createDiagnosticRecord, type DiagnosticRecord } from "../../../../launcher/shared/diagnostic-event.cjs";
 import { diagnosticContext, diagnosticError, diagnosticEvent } from "../../../diagnostics";
 import { abortWithDiagnostic, correlationContext, parseInterruption, readInterruption, type InterruptionEvidence } from "../../../interruption-diagnostics";
-import { isCompletionFenceState, isCompletionFenceCommit, type CompletionFenceState, type CompletionFenceCommit } from "../tools/completion-fence";
+import { isCompletionFenceState, isCompletionFenceCommit, isTextContinuationReservation, TEXT_CONTINUATION_FEATURE,
+  type CompletionFenceState, type CompletionFenceCommit, type TextContinuationReservation } from "../tools/completion-fence";
 import { validateContextFile } from "../prompt/context-attachments";
 import { validateStagedContext } from "../prompt/staged-context";
 import { validateInputFiles } from "../prompt/file-attachments";
@@ -44,6 +45,7 @@ interface RunMessage {
     modelFamily?: "5.6" | "6";
     capabilities: ChatGptWebCapabilities;
     nativeToolDefinitions?: import("../../../types").CodexTool[];
+    replyConfirmation?: { contextResyncId?: string };
     nativeConnector?: boolean;
     resumeAvailable?: boolean;
     retainConversation?: boolean;
@@ -53,6 +55,7 @@ interface RunMessage {
     compaction?: boolean;
     captureLunaCheckpoint?: boolean;
     externalProgress?: boolean;
+    textContinuation?: boolean;
   };
 }
 
@@ -93,6 +96,7 @@ type InputMessage = RunMessage
   | { type: "send_activation_ack"; id: string }
   | { type: "completion_fence_begin_ack"; id: string; requestId: number; result: CompletionFenceState }
   | { type: "completion_fence_commit_ack"; id: string; requestId: number; result: CompletionFenceCommit }
+  | { type: "text_continuation_reserve_ack"; id: string; requestId: number; result: TextContinuationReservation }
   | { type: "progress"; id: string; snapshot: ChatGptExternalTurnProgressSnapshot }
   | { type: "abort"; id: string; reason?: "compaction_handoff_accepted"; interruption?: InterruptionEvidence }
   | { type: "shutdown" };
@@ -109,6 +113,24 @@ const protocolOutput = createProcessLineWriter(stdout, error => handleOutputFail
 const diagnosticOutput = createProcessLineWriter(stderr, error => handleOutputFailure(error, "diagnostic"));
 
 const writeProtocol = (message: unknown): boolean => protocolOutput.write(JSON.stringify(message));
+
+/** A terminal frame is accepted once; wait for its write callback, never replay on failure. */
+async function writeTerminal(message: unknown): Promise<void> {
+  if (shuttingDown) return;
+  if (!writeProtocol(message)) {
+    const failure = outputFailure ?? new Error("Browser helper protocol output is closed");
+    handleOutputFailure(failure, "protocol");
+    throw failure;
+  }
+  await protocolOutput.flush();
+}
+
+function runOperation(id: string, operation: Promise<void>): void {
+  void operation.catch(error => {
+    if (outputFailure || shuttingDown) return;
+    return writeTerminal(browserHelperError(id, error));
+  }).catch(error => handleOutputFailure(error instanceof Error ? error : new Error(String(error)), "protocol"));
+}
 
 const diagnosticAt = (level: DiagnosticRecord["level"], ...values: unknown[]): void => {
   const line = values.map(value => typeof value === "string" ? value : JSON.stringify(value)).join(" ");
@@ -141,6 +163,11 @@ const completionFenceCommitWaiters = new Map<string, {
   resolve: (result: CompletionFenceCommit) => void;
   reject: (error: Error) => void;
 }>();
+const textContinuationWaiters = new Map<string, {
+  requestId: number;
+  resolve: (result: TextContinuationReservation) => void;
+  reject: (error: Error) => void;
+}>();
 let completionFenceRequestId = 0;
 let shuttingDown = false;
 let shutdownPromise: Promise<void> | undefined;
@@ -156,7 +183,6 @@ function requestShutdown(origin: string): Promise<void> {
     channel: outputFailureChannel, ...(outputFailure ? { error: diagnosticError(outputFailure) } : {}) });
   for (const id of abortControllers.keys()) abortTurn(id, origin);
   protocolOutput.close();
-  diagnosticOutput.close();
   for (const selection of preparedSelections.values()) selection.cancel();
   preparedSelections.clear();
   for (const waiter of sendActivationWaiters.values()) {
@@ -171,18 +197,35 @@ function requestShutdown(origin: string): Promise<void> {
     waiter.reject(new DOMException("Browser helper is shutting down", "AbortError"));
   }
   completionFenceCommitWaiters.clear();
+  for (const waiter of textContinuationWaiters.values()) {
+    waiter.reject(new DOMException("Browser helper is shutting down", "AbortError"));
+  }
+  textContinuationWaiters.clear();
   input.close();
-  void closeChatGptBrowserWorkers().then(
-    () => {
-      completeShutdown();
-      process.exit(0);
-    },
-    error => {
+  void (async () => {
+    let failed = false;
+    try { await closeChatGptBrowserWorkers(); }
+    catch (error) {
+      failed = true;
       diagnostic(`Browser helper shutdown failed: ${error instanceof Error ? error.message : String(error)}`);
-      completeShutdown();
-      process.exit(1);
-    },
-  );
+    }
+    diagnosticOutput.close();
+    // close() stops admission but preserves queued bytes. A broken parent pipe rejects
+    // promptly, without waiting for another potentially blocked output stream to drain.
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all([protocolOutput.flush(), diagnosticOutput.flush()]),
+        new Promise<never>((_resolve, reject) => {
+          flushTimer = setTimeout(() => reject(new Error("Browser helper shutdown output flush timed out")), 10_000);
+        }),
+      ]);
+    }
+    catch { failed = true; }
+    finally { if (flushTimer) clearTimeout(flushTimer); }
+    completeShutdown();
+    process.exit(failed || outputFailure ? 1 : 0);
+  })();
   return shutdownPromise;
 }
 
@@ -214,6 +257,10 @@ async function run(message: RunMessage): Promise<void> {
     throw new Error("Browser helper saved chat metadata is invalid");
   }
   if (message.turn.usagePurpose !== undefined && !["task", "tool-result", "compaction"].includes(message.turn.usagePurpose)) throw new Error("Invalid usage purpose");
+  if (message.turn.replyConfirmation !== undefined && (typeof message.turn.replyConfirmation !== "object" || message.turn.replyConfirmation === null
+    || (message.turn.replyConfirmation.contextResyncId !== undefined && typeof message.turn.replyConfirmation.contextResyncId !== "string"))) {
+    throw new Error("Browser helper page tool redirect is invalid");
+  }
   if (message.turn.compaction !== undefined && typeof message.turn.compaction !== "boolean") {
     throw new Error("Browser helper compaction flag is invalid");
   }
@@ -228,6 +275,10 @@ async function run(message: RunMessage): Promise<void> {
   }
   if (message.turn.externalProgress !== undefined && typeof message.turn.externalProgress !== "boolean") {
     throw new Error("Browser helper external progress flag is invalid");
+  }
+  if (message.turn.textContinuation !== undefined && (typeof message.turn.textContinuation !== "boolean"
+    || message.turn.textContinuation && !message.turn.externalProgress)) {
+    throw new Error("Browser helper text continuation capability is invalid");
   }
   const provider: CodexProviderConfig = {
     adapter: "chatgpt-web",
@@ -274,6 +325,7 @@ async function run(message: RunMessage): Promise<void> {
     ...(message.turn.modelFamily ? { modelFamily: message.turn.modelFamily } : {}),
     capabilities: message.turn.capabilities,
     ...(message.turn.nativeToolDefinitions ? { nativeToolDefinitions: message.turn.nativeToolDefinitions } : {}),
+    ...(message.turn.replyConfirmation ? { replyConfirmation: message.turn.replyConfirmation } : {}),
     ...(message.turn.nativeConnector ? { nativeConnector: true } : {}),
     prepare: prepareSelected,
     ...(message.turn.resumeAvailable ? { prepareResume: prepareSelected } : {}),
@@ -299,7 +351,22 @@ async function run(message: RunMessage): Promise<void> {
             reject(new Error("Browser helper could not begin the broker completion fence"));
           }
         }),
-        commit: (revision, browserReply) => new Promise<CompletionFenceCommit>((resolve, reject) => {
+        ...(message.turn.textContinuation ? {
+          reserveTextContinuation: (expectedRevision: number, attempt: number) => new Promise<TextContinuationReservation>((resolve, reject) => {
+            if (abortController.signal.aborted) { reject(abortController.signal.reason); return; }
+            if (textContinuationWaiters.has(message.id)) {
+              reject(new Error("Browser helper already awaits a text continuation reservation"));
+              return;
+            }
+            const requestId = ++completionFenceRequestId;
+            textContinuationWaiters.set(message.id, { requestId, resolve, reject });
+            if (!writeProtocol({ type: "event", id: message.id, event: "text_continuation_reserve", requestId, expectedRevision, attempt })) {
+              textContinuationWaiters.delete(message.id);
+              reject(new Error("Browser helper could not reserve text continuation"));
+            }
+          }),
+        } : {}),
+        commit: (revision, browserReply, reservationId) => new Promise<CompletionFenceCommit>((resolve, reject) => {
           if (completionFenceCommitWaiters.has(message.id)) {
             reject(new Error("Browser helper completion fence already awaits a commit result"));
             return;
@@ -307,7 +374,8 @@ async function run(message: RunMessage): Promise<void> {
           completionFenceRequestId += 1;
           const requestId = completionFenceRequestId;
           completionFenceCommitWaiters.set(message.id, { requestId, resolve, reject });
-          if (!writeProtocol({ type: "event", id: message.id, event: "completion_fence_commit", requestId, revision, browserReply })) {
+          if (!writeProtocol({ type: "event", id: message.id, event: "completion_fence_commit", requestId, revision, browserReply,
+            ...(reservationId !== undefined ? { reservationId } : {}) })) {
             completionFenceCommitWaiters.delete(message.id);
             reject(new Error("Browser helper could not commit the broker completion fence"));
           }
@@ -363,10 +431,11 @@ async function run(message: RunMessage): Promise<void> {
   };
   try {
     const text = await diagnosticContext.run(context, () => ChatGptBrowserWorker.forProvider(provider).run(turn));
-    writeProtocol({ type: "result", id: message.id, text });
+    await writeTerminal({ type: "result", id: message.id, text });
   } catch (error) {
+    if (outputFailure) throw error;
     const causedByAbort = abortController.signal.aborted && (error === abortController.signal.reason || error instanceof Error && error.name === "AbortError");
-    diagnosticContext.run(context, () => writeProtocol(browserHelperError(message.id, error, turn.traceId,
+    await diagnosticContext.run(context, () => writeTerminal(browserHelperError(message.id, error, turn.traceId,
       causedByAbort ? readInterruption(abortController.signal) : readInterruption(error))));
   } finally {
     preparedSelections.get(message.id)?.cancel();
@@ -380,6 +449,9 @@ async function run(message: RunMessage): Promise<void> {
     const commitWaiter = completionFenceCommitWaiters.get(message.id);
     completionFenceCommitWaiters.delete(message.id);
     commitWaiter?.reject(new DOMException("Browser helper turn ended before completion-fence commit", "AbortError"));
+    const continuationWaiter = textContinuationWaiters.get(message.id);
+    textContinuationWaiters.delete(message.id);
+    continuationWaiter?.reject(new DOMException("Browser helper turn ended before text continuation reservation", "AbortError"));
     abortControllers.delete(message.id);
     turnProgress.delete(message.id);
     turnContexts.delete(message.id);
@@ -394,9 +466,10 @@ async function verify(message: VerifyMessage): Promise<void> {
     const worker = maintenanceWorker(message);
     writeProtocol({ type: "stage", id: message.id, sequence: 1, stage: "running" });
     const selected = await worker.verifyConnector(message.id, abortController.signal);
-    writeProtocol({ type: "result", id: message.id, text: selected });
+    await writeTerminal({ type: "result", id: message.id, text: selected });
   } catch (error) {
-    writeProtocol(browserHelperError(message.id, error));
+    if (outputFailure) throw error;
+    await writeTerminal(browserHelperError(message.id, error));
   } finally {
     abortControllers.delete(message.id);
   }
@@ -437,9 +510,10 @@ async function maintain(message: InspectMessage | SmokeMessage | LimitsMessage):
         skipSend: message.skipSend === true,
         onCheck: phase => writeProtocol({ type: "check", id: message.id, phase }),
       });
-    writeProtocol({ type: "result", id: message.id, value });
+    await writeTerminal({ type: "result", id: message.id, value });
   } catch (error) {
-    writeProtocol(browserHelperError(message.id, error));
+    if (outputFailure) throw error;
+    await writeTerminal(browserHelperError(message.id, error));
   } finally {
     abortControllers.delete(message.id);
   }
@@ -509,6 +583,18 @@ input.on("line", line => {
     if (!waiter || waiter.requestId !== message.requestId) return;
     completionFenceCommitWaiters.delete(message.id);
     waiter.resolve(message.result);
+  } else if (message.type === "text_continuation_reserve_ack") {
+    if (!Number.isSafeInteger(message.requestId) || message.requestId <= 0 || !isTextContinuationReservation(message.result)) {
+      abortTurn(message.id, "helper_protocol");
+      const waiter = textContinuationWaiters.get(message.id);
+      textContinuationWaiters.delete(message.id);
+      waiter?.reject(new Error("Browser helper text continuation reservation is invalid"));
+      return;
+    }
+    const waiter = textContinuationWaiters.get(message.id);
+    if (!waiter || waiter.requestId !== message.requestId) return;
+    textContinuationWaiters.delete(message.id);
+    waiter.resolve(message.result);
   } else if (message.type === "progress") {
     // Progress is meaningful only for a turn this helper is currently running. Ignore every other
     // id so the mirror map remains owned by active turn lifecycles.
@@ -539,15 +625,18 @@ input.on("line", line => {
     const commitWaiter = completionFenceCommitWaiters.get(message.id);
     completionFenceCommitWaiters.delete(message.id);
     commitWaiter?.reject(new DOMException("Browser helper turn aborted before completion-fence commit", "AbortError"));
+    const continuationWaiter = textContinuationWaiters.get(message.id);
+    textContinuationWaiters.delete(message.id);
+    continuationWaiter?.reject(new DOMException("Browser helper turn aborted before text continuation reservation", "AbortError"));
   }
   else if (message.type === "shutdown") {
     void requestShutdown("helper_shutdown_requested");
   } else if (message.type === "verify") {
-    void verify(message).catch(error => writeProtocol(browserHelperError(message.id, error)));
+    runOperation(message.id, verify(message));
   } else if (message.type === "inspect" || message.type === "smoke" || message.type === "limits") {
-    void maintain(message).catch(error => writeProtocol(browserHelperError(message.id, error)));
+    runOperation(message.id, maintain(message));
   } else if (message.type === "run") {
-    void run(message).catch(error => writeProtocol(browserHelperError(message.id, error)));
+    runOperation(message.id, run(message));
   } else {
     // Never treat an unrecognised frame as a run; unsupported protocol data fails explicitly.
     writeProtocol({
@@ -568,4 +657,4 @@ process.once("SIGTERM", () => {
 });
 
 // Advertise the optional frames this helper understands so the daemon can negotiate them explicitly.
-writeProtocol({ type: "ready", features: ["progress", "tool-boundary-ack", "completion-fence", "browser-reply-fence", "mcp-delivery-observation", "context-file", "staged-context", "skill-attachments", "input-files", "attachment-timeout"] });
+writeProtocol({ type: "ready", features: ["progress", "tool-boundary-ack", "completion-fence", "browser-reply-fence", "mcp-delivery-observation", "context-file", "staged-context", "skill-attachments", "input-files", "attachment-timeout", TEXT_CONTINUATION_FEATURE] });

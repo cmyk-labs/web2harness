@@ -2,17 +2,20 @@ import { expect, spyOn, test } from "bun:test";
 import { ChatGptModelMenuRecovery, ChatGptModelMenuObservationUnavailableError } from "../../../../src/adapters/chatgpt-web/browser/model-menu-recovery";
 import { assertChatGptModelFamily } from "../../../../src/adapters/chatgpt-web/browser/model-selection";
 import { diagnosticError } from "../../../../src/diagnostics";
+import { ChatGptWebAdapterError } from "../../../../src/adapters/chatgpt-web/adapter-error";
 
 function fixture() {
-  let closed = false, nodeId = 1, url = "https://chatgpt.com/", connected = true, visible = true;
+  let closed = false, nodeId = 1, documentId = "document-1", url = "https://chatgpt.com/", connected = true, visible = true;
   const control = { evaluateAll: async () => ({ connected: true, closed }) };
-  const menu = { menu: {} as never, sliderContainer: { evaluateAll: async () => ({ count: 1, connected, visible, nodeId }) } as never };
+  const observed = { evaluateAll: async () => ({ count: 1, connected, visible, nodeId, documentId }) };
+  const menu = { menu: observed as never, sliderContainer: observed as never };
   const page = { url: () => url, isClosed: () => false } as never;
   return { page, control: control as never, menu,
     close: () => { closed = true; visible = false; },
     reopen: () => { closed = false; visible = true; },
     remount: () => { nodeId++; },
     navigate: () => { url += "other"; },
+    reload: () => { documentId = "document-2"; nodeId = 1; },
     hide: () => { visible = false; },
   };
 }
@@ -54,7 +57,7 @@ test("a second disappearance terminates with both errors retained instead of loo
   expect(attempts).toBe(2);
 });
 
-for (const scenario of ["no-change", "invalid-range", "locked", "mismatch", "navigation", "never-visible"])
+for (const scenario of ["no-change", "invalid-range", "locked", "mismatch", "navigation", "same-url-reload", "never-visible"])
 test(`menu recovery does not retry ${scenario}`, async () => {
   const f = fixture(), recovery = new ChatGptModelMenuRecovery();
   let attempts = 0;
@@ -67,6 +70,7 @@ test(`menu recovery does not retry ${scenario}`, async () => {
     return read(async () => {
       if (scenario !== "no-change") f.close();
       if (scenario === "navigation") f.navigate();
+      if (scenario === "same-url-reload") f.reload();
       throw error;
     });
   })).rejects.toBe(error);
@@ -74,7 +78,7 @@ test(`menu recovery does not retry ${scenario}`, async () => {
 });
 
 test("cancellation and navigation during evidence capture cannot reopen a menu", async () => {
-  for (const cancel of [true, false]) {
+  for (const action of ["cancel", "navigate", "reload"]) {
     const f = fixture(), abort = new AbortController(), recovery = new ChatGptModelMenuRecovery(abort.signal);
     let attempts = 0;
     const error = timeout();
@@ -82,18 +86,36 @@ test("cancellation and navigation during evidence capture cannot reopen a menu",
       attempts++;
       const read = await recovery.observe(f.page, f.control, f.menu);
       return read(async () => { f.close(); throw error; });
-    }, async () => { cancel ? abort.abort() : f.navigate(); });
-    if (cancel) await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    }, async () => { action === "cancel" ? abort.abort() : action === "reload" ? f.reload() : f.navigate(); });
+    if (action === "cancel") await expect(result).rejects.toMatchObject({ name: "AbortError" });
     else await expect(result).rejects.toBe(error);
     expect(attempts).toBe(1);
   }
+});
+
+test("family selection and later reads share a single recovery allowance", async () => {
+  const f = fixture(), recovery = new ChatGptModelMenuRecovery();
+  const selectionError = new ChatGptWebAdapterError("Family control disappeared", {
+    status: 400, errorType: "invalid_request_error", code: "model_version_unavailable", retryable: false, cause: timeout(),
+  });
+  const readError = timeout();
+  let attempts = 0;
+  await expect(recovery.run(async () => {
+    f.reopen();
+    const first = ++attempts === 1;
+    const operation = first ? await recovery.observeFamilySelection(f.page, f.control, f.menu)
+      : await recovery.observe(f.page, f.control, f.menu);
+    return operation(async () => { f.close(); throw first ? selectionError : readError; });
+  })).rejects.toBe(readError);
+  expect(attempts).toBe(2);
 });
 
 test("family verification distinguishes missing reads from a real mismatch followed by disappearance", async () => {
   for (const mismatchFirst of [false, true]) {
     let reads = 0;
     const menu = {
-      menu: { getByRole: () => ({ evaluateAll: async () => ({ count: mismatchFirst && reads === 0 ? 1 : 0, checked: true }) }) },
+      menu: { getByRole: () => ({ count: async () => mismatchFirst && reads === 0 ? 1 : 0,
+        evaluateAll: async () => ({ count: mismatchFirst && reads === 0 ? 1 : 0, checked: true }) }) },
       slider: { evaluateAll: async () => ++reads === 1 && mismatchFirst
         ? { min: "0", max: "3", value: "2", descriptions: ["5.6 High"] } : undefined },
     } as unknown as Parameters<typeof assertChatGptModelFamily>[0];

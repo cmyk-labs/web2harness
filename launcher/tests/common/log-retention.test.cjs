@@ -6,7 +6,11 @@ const path = require("node:path");
 const { appendBoundedLog, maintainLogDirectory, pruneLogDirectory, managedLogFiles, MAX_LOG_BYTES } = require("../../shared/log-retention.cjs");
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "w2h-log-retention-"));
-  t.after(() => { assert.match(path.basename(root), /^w2h-log-retention-/); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => {
+    assert.equal(path.dirname(path.resolve(root)), fs.realpathSync(os.tmpdir()));
+    assert.match(path.basename(root), /^w2h-log-retention-/);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   return root;
 }
 test("all helper logs rotate, and expired archives are removed while unknown files survive", t => {
@@ -54,4 +58,45 @@ test("the directory byte budget and diagnostic export include helper archives", 
   const { collectDiagnostics } = require("../../electron/diagnostics/bundle.cjs");
   const result = collectDiagnostics({ logsDirectory: root, coreHome: root });
   assert.ok(result.records.some(record => record.event === "update.worker" && record.detail.message === "update complete"));
+});
+
+test("active logs survive expiry and budget pressure while new faults remain writable", t => {
+  const root = fixture(t), active = path.join(root, "daemon.stdout.log"), fatal = path.join(root, "launcher-fatal.log");
+  fs.writeFileSync(active, ""); fs.truncateSync(active, 101 * 1024 * 1024);
+  const archive = path.join(root, `launcher.${Date.now()}-aaaa.jsonl`);
+  fs.writeFileSync(archive, "old");
+  fs.utimesSync(active, new Date(0), new Date(0));
+  const result = pruneLogDirectory(root, Date.now() + 8 * 86400000);
+  assert.equal(result.overBudget, true); assert.equal(result.removedFiles, 1);
+  assert.equal(fs.statSync(active).size, 101 * 1024 * 1024);
+  assert.doesNotThrow(() => appendBoundedLog(fatal, "new fault trace=fixture-123\n"));
+  assert.equal(fs.readFileSync(fatal, "utf8"), "new fault trace=fixture-123\n");
+});
+
+test("unsafe archive entries do not interrupt new records and are excluded from export", t => {
+  const root = fixture(t), active = path.join(root, "launcher.jsonl"), protectedFile = path.join(root, "private.txt");
+  fs.writeFileSync(protectedFile, "private evidence");
+  const linked = path.join(root, `launcher.${Date.now()}-aaaa.jsonl`);
+  fs.linkSync(protectedFile, linked);
+  const malformed = path.join(root, `launcher.${Date.now()}-bbbb.jsonl`);
+  fs.mkdirSync(malformed); fs.writeFileSync(path.join(malformed, "keep.txt"), "keep");
+  const result = pruneLogDirectory(root, Date.now() + 8 * 86400000);
+  assert.equal(result.skippedFiles, 2);
+  assert.doesNotThrow(() => appendBoundedLog(active, "new fault\n"));
+  const { logFiles } = require("../../electron/diagnostics/log-files.cjs");
+  assert.deepEqual(logFiles(active), [active]);
+  assert.equal(fs.readFileSync(protectedFile, "utf8"), "private evidence");
+  assert.equal(fs.readFileSync(path.join(malformed, "keep.txt"), "utf8"), "keep");
+});
+
+test("shared log enumeration retains legacy .1 export and respects redirected parents", t => {
+  const root = fixture(t), logs = path.join(root, "logs"), redirect = path.join(root, "redirect");
+  fs.mkdirSync(logs); const file = path.join(logs, "launcher.jsonl");
+  fs.writeFileSync(file, "current"); fs.writeFileSync(`${file}.1`, "historical");
+  const { logFiles } = require("../../electron/diagnostics/log-files.cjs");
+  assert.deepEqual(logFiles(file).sort(), [file, `${file}.1`].sort());
+  fs.symlinkSync(logs, redirect, process.platform === "win32" ? "junction" : "dir");
+  assert.deepEqual(logFiles(path.join(redirect, "launcher.jsonl")), []);
+  pruneLogDirectory(redirect, Date.now() + 8 * 86400000);
+  assert.equal(fs.readFileSync(`${file}.1`, "utf8"), "historical");
 });

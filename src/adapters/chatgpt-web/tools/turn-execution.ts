@@ -153,6 +153,8 @@ interface ChatGptTurnRuntimeBase {
   trace: ChatGptTraceFeed;
   text: ChatGptTextFeed;
   usageInput?: CodexParsedRequest;
+  /** This browser round’s input, independent of later turns on the same page. */
+  readonly conversationInputTokens?: number;
   conversationKey?: string;
   releaseRetainedConversation?: () => Promise<void>;
   /** Release only this response's terminal page, never a newer owner of the same conversation. */
@@ -482,8 +484,12 @@ export class ChatGptTurnSession {
     return this.rounds.get(key)?.failure;
   }
 
+  hasDeliveredToolCalls(): boolean {
+    return [...this.rounds.values()].some(round => round.events.some(event => event.type === "tool_call_start"));
+  }
+
   roundHasTerminalEvent(key: string): boolean {
-    return this.rounds.get(key)?.events.some(event => event.type === "done" || event.type === "error") === true;
+    return this.rounds.get(key)?.events.some(event => event.type === "done" || event.type === "incomplete" || event.type === "error") === true;
   }
 
   cancel(reason?: Error): void {
@@ -524,6 +530,11 @@ export class ChatGptTurnSession {
   }
 }
 
+type ChatGptConversationRelease = {
+  ownerKeys: ReadonlySet<string>;
+  release: () => Promise<void>;
+};
+
 export class ChatGptTurnSessions {
   private readonly entries = new Map<string, ChatGptTurnSession>();
   private readonly cancelledTraces = new Map<string, { reason: Error; at: number }>();
@@ -532,6 +543,9 @@ export class ChatGptTurnSessions {
   private readonly retirements = new Map<string, Promise<void>>();
   private readonly ownerRetirements = new Map<string, Promise<void>>();
   private readonly conversationRetirements = new Map<string, Promise<void>>();
+  // Detaching logical ownership is not proof of physical release. Keep failed full-release
+  // intent until an owned, idempotent cleanup succeeds; never restart the retired task.
+  private readonly conversationReleases = new Map<string, ChatGptConversationRelease>();
 
   constructor(
     private readonly ttlMs = 30 * 60_000,
@@ -556,7 +570,9 @@ export class ChatGptTurnSessions {
     }
     // Browser capacity is leased by the shared Launcher queue. This registry also
     // contains waiting requests; its bounded receipt budget is not a Web concurrency cap.
-    if (this.entries.size >= this.maxEntries) throw new Error(`ChatGPT web session registry is full (${this.maxEntries} entries)`);
+    if (this.entries.size + this.conversationReleases.size >= this.maxEntries) {
+      throw new Error(`ChatGPT web session registry is full (${this.maxEntries} entries including retained cleanups)`);
+    }
     const session = new ChatGptTurnSession(start(), traceId, ownerKey, nativeTurnId, nativeThreadId, instruction);
     this.entries.set(key, session);
     const conversationKey = session.conversationKey();
@@ -584,6 +600,11 @@ export class ChatGptTurnSessions {
         if (existing.supersededError) throw existing.supersededError;
         existing.touch();
         return existing;
+      }
+      const release = [...this.conversationReleases].find(([, intent]) => intent.ownerKeys.has(ownerKey));
+      if (release) {
+        await awaitWithAbort(this.runConversationRelease(release[0], release[1]), signal);
+        continue;
       }
       const pending = this.retirements.get(key) ?? this.ownerRetirements.get(ownerKey);
       if (pending) {
@@ -661,7 +682,10 @@ export class ChatGptTurnSessions {
 
   /** Wait for a retained conversation epoch that has been detached but not physically released. */
   async waitForConversationRetirement(conversationKey: string, signal?: AbortSignal): Promise<void> {
-    const pending = this.conversationRetirements.get(conversationKey);
+    if (signal?.aborted) throw new DOMException("ChatGPT web turn aborted", "AbortError");
+    const release = this.conversationReleases.get(conversationKey);
+    const pending = this.conversationRetirements.get(conversationKey)
+      ?? (release ? this.runConversationRelease(conversationKey, release) : undefined);
     if (pending) await awaitWithAbort(pending, signal);
   }
 
@@ -700,6 +724,11 @@ export class ChatGptTurnSessions {
       await pending;
       return 0;
     }
+    const retry = this.conversationReleases.get(conversationKey);
+    if (retry) {
+      await this.runConversationRelease(conversationKey, retry);
+      return 0;
+    }
     const matches = [...this.entries].filter(([, session]) => (
       session.conversationKey() === conversationKey
     ));
@@ -723,20 +752,37 @@ export class ChatGptTurnSessions {
       }
     }
     if (preserved) this.entries.set(preserved.executionKey, preserved.session);
-    const release = matches.findLast(([, session]) => (
+    const runtime = matches.findLast(([, session]) => (
       session.runtime.releaseRetainedConversation !== undefined
-    ))?.[1].runtime.releaseRetainedConversation;
-    const retirement = Promise.all(matches.map(([, session]) => session.physicalSettlement))
-      .then(async () => { await release?.(); });
+    ))?.[1].runtime;
+    const settlements = matches.map(([, session]) => session.physicalSettlement);
+    const release: ChatGptConversationRelease = {
+      ownerKeys: new Set(matches.flatMap(([, session]) => session.ownerKey ? [session.ownerKey] : [])),
+      release: async () => {
+        await Promise.all(settlements);
+        await runtime?.releaseRetainedConversation?.();
+      },
+    };
+    this.conversationReleases.set(conversationKey, release);
+    await this.runConversationRelease(conversationKey, release);
+    return matches.length;
+  }
+
+  private runConversationRelease(conversationKey: string, release: ChatGptConversationRelease): Promise<void> {
+    const existing = this.conversationRetirements.get(conversationKey);
+    if (existing) return existing;
+    const retirement = Promise.resolve().then(() => release.release());
     this.conversationRetirements.set(conversationKey, retirement);
-    try {
-      await retirement;
-    } finally {
+    const forgetPending = () => {
       if (this.conversationRetirements.get(conversationKey) === retirement) {
         this.conversationRetirements.delete(conversationKey);
       }
-    }
-    return matches.length;
+    };
+    void retirement.then(() => {
+      forgetPending();
+      if (this.conversationReleases.get(conversationKey) === release) this.conversationReleases.delete(conversationKey);
+    }, forgetPending);
+    return retirement;
   }
 
   async waitForRetirement(key: string): Promise<void> {
@@ -856,6 +902,37 @@ export class ChatGptTurnSessions {
       matches.map(([key, session]) => this.beginRetirement(key, session, reason)),
     ).then(() => undefined);
     return { cancelled: matches.length, settlement };
+  }
+
+  /** A trusted native terminal is not inferred from disconnect, idle counters, or model prose. */
+  prepareNativeTerminalRetirement(
+    threadId: string,
+    turnId: string,
+    kind: "aborted" | "completed",
+  ): () => Promise<void> {
+    const reason = new DOMException(`Native Codex subagent turn ${kind}`, "AbortError");
+    const matches = [...this.entries].filter(([, session]) => session.nativeThreadId === threadId
+      && session.nativeTurnId === turnId
+      && (kind === "aborted" || session.isActive() || session.hasDeliveredToolCalls()
+        || session.settledOutcome()?.type === "error"));
+    if (kind === "aborted") this.rememberNativeCancellation(threadId, turnId, reason);
+    for (const [key, session] of matches) {
+      // Keep completed response journals replayable. A successful final-only page remains a
+      // reusable conversation; older tool-call traces cannot release a newer page owner.
+      if (kind === "aborted" || session.settledOutcome()?.type !== "final") this.entries.delete(key);
+      this.forgetConversationHead(session);
+      const conversationKey = session.conversationKey();
+      if (conversationKey) session.detachConversation(conversationKey);
+      if (session.isActive()) session.cancel(reason);
+    }
+    // Capture the exact sessions once. A failed release must retry these idempotent operations,
+    // not look up the now-removed entries and falsely report zero work as successful cleanup.
+    return () => Promise.all(matches.map(([key, session]) => this.beginRetirement(key, session, reason)))
+      .then(() => undefined);
+  }
+
+  hasNativeTurn(threadId: string, turnId: string): boolean {
+    return [...this.entries.values()].some(session => session.nativeThreadId === threadId && session.nativeTurnId === turnId);
   }
 
   cancelledError(traceId: string, identity?: { threadId?: string; turnId?: string }): Error | undefined {

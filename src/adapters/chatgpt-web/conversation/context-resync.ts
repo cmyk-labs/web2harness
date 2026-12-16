@@ -15,6 +15,11 @@ export function contextResyncContract(id: string): string[] {
   ];
 }
 
+/** The complete rule travels with the complete context; an appended round repeats its signal. */
+export function contextResyncReminder(id: string): string {
+  return `If earlier context is no longer readable, return only a fenced ${CONTEXT_RESYNC_FENCE} JSON block ${JSON.stringify({ request_id: id, reason: "missing_prefix" })} instead of guessing.`;
+}
+
 export function contextResyncProgress(language: Language = "en"): string {
   return language === "zh-CN" ? "正在重新同步任务上下文（1/1）…" : "Resynchronizing task context (1/1)…";
 }

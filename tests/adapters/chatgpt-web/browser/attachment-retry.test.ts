@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
-import { chromium, type Page } from "playwright-core";
+import type { Page } from "playwright-core";
+import { domChromium as chromium } from "../../../fixtures/dom-browser";
 import { attachChatGptFilesWithRetry, chatGptAttachmentCard } from "../../../../src/adapters/chatgpt-web/browser/attachment-retry";
 import { ChatGptAttachmentUploadError } from "../../../../src/adapters/chatgpt-web/browser/attachment-upload";
 
@@ -145,6 +146,28 @@ test.skipIf(!executable)("cancelling the backoff stops reupload and leaves succe
     expect(await page.getByRole("button", { name: "移除 kept.txt", exact: true }).count()).toBe(1);
   });
 }, 15_000);
+
+test.skipIf(!executable)("upstream 1034: a renamed WebP card and processing receipt belong to the PNG upload", async () => {
+  await fixture(async page => {
+    await page.evaluate(() => {
+      const el = document.querySelector("input")!;
+      el.onchange = () => {
+        const name = "picture(20261202-091435).webp";
+        const card = document.createElement("div");
+        card.setAttribute("role", "group");
+        card.setAttribute("aria-label", name);
+        card.textContent = "ready";
+        el.parentElement!.append(card);
+        void fetch("/backend-api/files/process_upload_stream", {
+          method: "POST", body: JSON.stringify({ file_name: name, file_id: name, mode: "normal" }),
+        }).then(response => response.text());
+      };
+    });
+    const input = { name: "picture.png", mimeType: "image/png", buffer: Buffer.from("original") };
+    await attachChatGptFilesWithRetry(page, page.locator("form"), [input], AbortSignal.timeout(6000), 2500, async () => {});
+    expect((await state(page)).sends).toBe(0);
+  });
+}, 15000);
 
 test.skipIf(!executable)("submission evidence during backoff prevents reupload and preserves the original failure", async () => {
   await fixture(async page => {

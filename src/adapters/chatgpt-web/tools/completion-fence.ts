@@ -1,5 +1,28 @@
 import { ChatGptWebAdapterError } from "../adapter-error";
 
+export const TEXT_CONTINUATION_FEATURE = "text-continuation-v1";
+export type TextContinuationDenial = "manual" | "terminal" | "pending_batch" | "tool_required"
+  | "unsupported" | "attempt_out_of_order" | "stale_reservation";
+export type TextContinuationReservation =
+  | { state: "reserved"; reservationId: string; attempt: number; revision: number }
+  | { state: "busy" | "revision_changed" }
+  | { state: "denied"; reason: TextContinuationDenial };
+
+export function isTextContinuationReservationId(value: unknown): value is string {
+  return typeof value === "string" && /^continuation_[a-f0-9]{48}$/.test(value);
+}
+
+export function isTextContinuationReservation(value: unknown): value is TextContinuationReservation {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  if (item.state === "reserved") return Object.keys(item).length === 4
+    && isTextContinuationReservationId(item.reservationId) && count(item.attempt) && (item.attempt as number) >= 1
+    && count(item.revision);
+  if (item.state === "busy" || item.state === "revision_changed") return Object.keys(item).length === 1;
+  return item.state === "denied" && Object.keys(item).length === 2 && typeof item.reason === "string"
+    && ["manual", "terminal", "pending_batch", "tool_required", "unsupported", "attempt_out_of_order", "stale_reservation"].includes(item.reason);
+}
+
 export type CompletionFenceState =
   | { state: "ready"; revision: number; awaitingToolResults?: boolean }
   | { state: "already_committed"; revision: number; awaitingToolResults?: boolean }

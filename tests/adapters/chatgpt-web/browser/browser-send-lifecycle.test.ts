@@ -118,17 +118,20 @@ test.each(["preflight-failed", "ready-changed", "unknown", "confirmed", "duplica
   }, 40_000, // An intact source performs the production 30-second read-only reconciliation.
 );
 
-test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-timeout", "duplicate-request", "cancelled", "disconnected", "delayed-source", "delayed-cancel", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "no-final", "saved-no-final", "saved-recovered", "progress-source", "progress-dom", "progress-cancel", "progress-consumer"])("worker handles an identity-bound %s source without relying on a rendered answer", async state => {
+test.each(["trimmed-url", "dropped-stream", "dropped-missing-dom", "unsupported-op", "complete", "incomplete", "output-limit", "late-accepted", "late-timeout", "duplicate-request", "cancelled", "disconnected", "delayed-source", "delayed-cancel", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "no-final", "saved-no-final", "saved-recovered", "progress-source", "progress-dom", "progress-cancel", "progress-consumer"])("worker handles an identity-bound %s source without relying on a rendered answer", async state => {
   const root = mkdtempSync(join(tmpdir(), "web2harness-source-worker-"));
   let acceptanceTimer: ReturnType<typeof setTimeout> | undefined;
   let clockRestore: (() => void) | undefined;
+  const cancel = new AbortController();
   try {
     const saved = state.startsWith("saved-"), noFinal = state === "no-final" || saved;
     const worker: any = ChatGptBrowserWorker.forProvider({ adapter: "chatgpt-web", baseUrl: `browser://${root}`,
       chatgptWeb: { localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: false,
         useSavedChats: saved, storageStatePath: join(root, "auth.json"), browserDiagnosticsPath: join(root, "diagnostics") } });
     const progress = state.startsWith("progress-");
-    const domFallback = state === "complete-dom" || state === "foreign-dom" || state === "partial-dom" || state === "progress-dom";
+    const dropped = state === "dropped-stream" || state === "dropped-missing-dom";
+    const stalled = dropped || state === "unsupported-op";
+    const domFallback = stalled || state === "trimmed-url" || state === "complete-dom" || state === "foreign-dom" || state === "partial-dom" || state === "progress-dom";
     const text = domFallback ? "Complete DOM answer." : "| Name | Value |\n| --- | --- |\n| Alpha | beta_code |\n\n```ps1\n'Literal *text*'\n```\n\nSame\n\nSame";
     const user = { id: "current-user", author: { role: "user" }, content: { content_type: "text", parts: ["input"] } };
     const frames = ["v1", { type: "input_message", conversation_id: "current", input_message: user },
@@ -139,9 +142,18 @@ test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-time
     if (domFallback) (frames[2] as any).v.message.metadata.model_dil_v2 = {
       fallbackMarkdownVersion: 2, fallbackMarkdown: text,
     };
+    if (state === "trimmed-url") {
+      const meta = (frames[2] as any).v.message.metadata;
+      delete meta.model_dil_v2;
+      meta.content_references = [{ type: "url" }];
+      frames.splice(3, 0, { p: "", o: "patch", v: [
+        { p: "/message/metadata/safe_urls", o: "truncate", v: 1 },
+      ] } as any);
+    }
+    if (state === "unsupported-op") frames.splice(3, 0, { p: "/message/metadata/unknown", o: "mystery", v: 1 } as any);
     const encoded = (values: unknown[]) => Buffer.from(values.map(v => `data: ${v === "[DONE]" ? v : JSON.stringify(v)}\n\n`).join("")).toString("base64");
     const delayed = state === "delayed-source" || state === "delayed-cancel" || state === "delayed-dom-source" || progress && !domFallback;
-    const body = encoded(noFinal ? [...frames.slice(0, 2), ...frames.slice(3)] : delayed ? frames.slice(0, 3) : frames);
+    const body = encoded(noFinal ? [...frames.slice(0, 2), ...frames.slice(3)] : delayed || dropped ? frames.slice(0, 3) : frames);
     const turnIds = { turn_exchange_id: "exchange", working_turn_id: "working" };
     const final = (frames[2] as any).v.message;
     const savedBody = JSON.stringify({ conversation_id: "current", current_node: state === "saved-recovered" ? "answer" : user.id,
@@ -152,7 +164,6 @@ test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-time
     const commentary: string[] = [], deliveryOrder: string[] = [];
     let lastProgress = "", progressReads = 0;
     const sessions: EventEmitter[] = [];
-    const cancel = new AbortController();
     const receipts: any[] = [];
     let disconnected = false, reloads = 0;
     const absent: any = { filter() { return this; }, last() { return this; }, getByText() { return this; }, getByTestId() { return this; }, isVisible: async () => false };
@@ -167,7 +178,10 @@ test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-time
           session.emit("Network.loadingFinished", { requestId: "saved-readback" });
         }
       },
-      evaluate: async () => ({}), locator: () => absent, context: () => ({ newCDPSession: async () => {
+      evaluate: async () => ({}),
+      locator: (selector: string) => domReadStarted && state === "dropped-missing-dom" && selector.includes("stop-button")
+        ? { ...absent, isVisible: async () => true } : absent,
+      context: () => ({ newCDPSession: async () => {
         const session = Object.assign(new EventEmitter(), { detach: async () => {}, send: async (method: string) =>
           method === "Page.getFrameTree" ? { frameTree: { frame: { id: "owned" } } }
             : method === "Network.streamResourceContent" ? { bufferedData: body }
@@ -182,7 +196,8 @@ test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-time
         session.emit("Network.requestWillBeSent", { frameId: "owned", requestId: "response", request: { method: "POST", url: "https://chatgpt.com/backend-api/f/conversation",
           postData: JSON.stringify({ action: "next", messages: [{ ...user, content: { parts: [prompt] } }] }) } });
         session.emit("Network.responseReceived", { requestId: "response", response: { status: 200, mimeType: "text/event-stream", url: "https://chatgpt.com/backend-api/f/conversation" } });
-        if (!delayed) session.emit("Network.loadingFinished", { requestId: "response" });
+        if (dropped) session.emit("Network.loadingFailed", { requestId: "response", canceled: false });
+        else if (!delayed) session.emit("Network.loadingFinished", { requestId: "response" });
         if (noFinal && state !== "saved-recovered" && session === sessions.at(-1)) acceptanceTimer = setTimeout(() => {
           beforeTerminal.push(deltas.length, completedResponses);
           const now = Date.now.bind(Date);
@@ -238,19 +253,20 @@ test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-time
       }, { once: true }));
     };
     if (domFallback || state === "delayed-dom-source" || progress) {
+      if (state === "dropped-missing-dom") worker.reconcileAssistantTurnBinding = async () => ({ identity: "owned" });
       worker.waitForNewAssistantTurn = async () => ({ identity: "owned", locator: absent, acceptedTurnIdentities: [] });
       worker.responseDomSnapshot = async () => {
         domReadStarted = true;
         if (state === "delayed-dom-source") return new Promise(() => {});
-        if (state === "partial-dom" && !acceptanceTimer) {
+        if ((stalled || state === "partial-dom") && !acceptanceTimer) {
           acceptanceTimer = setTimeout(() => {
             const now = Date.now.bind(Date);
-            const clock = spyOn(Date, "now").mockImplementation(() => now() + 120_001);
+            const clock = spyOn(Date, "now").mockImplementation(() => now() + (stalled ? 600_001 : 120_001));
             clockRestore = () => clock.mockRestore();
           }, 600);
         }
         if (progress) lastProgress = `Pending public commentary ${++progressReads}`;
-        return { responsePresent: true, contentState: state === "partial-dom" ? "partial" : "complete",
+        return { responsePresent: state !== "dropped-missing-dom", contentState: state === "partial-dom" ? "partial" : "complete",
           messageId: state === "foreign-dom" ? "foreign" : "answer",
           visibleText: text, fullHtml: "<p>" + text + "</p>",
           markdownSegments: [{ key: "final", html: "<p>" + text + "</p>", text, streamable: false }],
@@ -262,7 +278,9 @@ test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-time
     let completedResponses = 0;
     const result = worker.runBrowserTurnObserved({ traceId: `source-${state}`, modelId: "gpt-5.6-sol", reasoning: "xhigh",
       capabilities: { localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: false },
-      queueTicket: { id: "source-task", secret: "source-secret" }, abortSignal: cancel.signal, ...(state === "output-limit" ? { uiLanguage: "zh-CN" } : {}),
+      queueTicket: { id: "source-task", secret: "source-secret" },
+      abortSignal: stalled ? AbortSignal.any([cancel.signal, AbortSignal.timeout(4_000)]) : cancel.signal,
+      ...(state === "output-limit" ? { uiLanguage: "zh-CN", compaction: true } : {}),
       prepare: async () => ({ text: "input", images: [], release() {} }), onTextDelta: (delta: string) => { deliveryOrder.push("answer"); deltas.push(delta); if (state === "consumer-failed") throw consumerFailure; },
       onCommentary: (delta: string) => { deliveryOrder.push("commentary"); commentary.push(delta); if (state === "progress-consumer") throw consumerFailure; },
       onResponseCompleted: () => { completedResponses++; },
@@ -276,7 +294,12 @@ test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-time
       }
       expect(progressReads).toBeGreaterThan(0);
     }
-    else if (["complete", "late-accepted", "late-timeout", "delayed-source", "complete-dom", "delayed-dom-source", "saved-recovered"].includes(state)) { expect(await result).toBe(text); expect(deltas).toEqual([text]); }
+    else if (stalled) {
+      await expect(result).rejects.toMatchObject({ retryable: false,
+        code: dropped ? "chatgpt_request_network_failed" : "chatgpt_completion_unconfirmed" });
+      expect(deltas).toEqual([]);
+    }
+    else if (["trimmed-url", "complete", "late-accepted", "late-timeout", "delayed-source", "complete-dom", "delayed-dom-source", "saved-recovered"].includes(state)) { expect(await result).toBe(text); expect(deltas).toEqual([text]); }
     else if (state === "partial-dom") {
       await expect(result).rejects.toMatchObject({ code: "browser_stream_inconsistent",
         cause: { code: "chatgpt_response_extraction_timeout" } });
@@ -291,31 +314,34 @@ test.each(["complete", "incomplete", "output-limit", "late-accepted", "late-time
     else if (state === "consumer-failed") { await expect(result).rejects.toBe(consumerFailure); expect(deltas).toEqual([text]); }
     else if (state === "delayed-cancel") { await expect(result).rejects.toMatchObject({ name: "AbortError" }); expect(deltas).toEqual([]); }
     else if (state === "incomplete") { await expect(result).rejects.toMatchObject({ code: "chatgpt_response_source_invalid" }); expect(deltas).toEqual([]); }
-    else if (state === "output-limit") { await expect(result).rejects.toMatchObject({ code: "chatgpt_output_limit", retryable: false, message: expect.stringContaining("单条回复长度上限") }); expect(deltas).toEqual([]); }
+    else if (state === "output-limit") { await expect(result).rejects.toMatchObject({ name: "ChatGptIncompleteResponse", code: "chatgpt_output_limit", reason: "continuation_failed", text, continuationCount: 1, retryable: false, message: expect.stringContaining("已保留") }); expect(deltas).toEqual([]); }
     else if (state === "cancelled") { await expect(result).rejects.toThrow(); expect(deltas).toEqual([]); }
     else { await expect(result).rejects.toMatchObject({ code: "chatgpt_send_outcome_unknown" }); expect(deltas).toEqual([]); }
-    expect(presses).toBe(1);
+    // A truncated compaction sends its one continuation; every other state sends once.
+    expect(presses).toBe(state === "output-limit" ? 2 : 1);
     expect(reloads).toBe(saved ? 1 : 0);
-    expect(completedResponses).toBe(["complete", "late-accepted", "late-timeout", "delayed-source", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "saved-recovered", "progress-source", "progress-dom", "progress-consumer"].includes(state) ? 1 : 0);
+    expect(completedResponses).toBe(["trimmed-url", "complete", "late-accepted", "late-timeout", "delayed-source", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "saved-recovered", "progress-source", "progress-dom", "progress-consumer"].includes(state) ? 1 : 0);
     if (delayed) {
       expect(beforeTerminal).toEqual([0, 0]);
       if (state === "delayed-dom-source" || progress) expect(domReadStarted).toBeTrue();
       else { expect(bindingStarted).toBeTrue(); expect(bindingRetired).toBeTrue(); }
     }
-    expect(receipts).toEqual([{ id: "source-task", secret: "source-secret", permit: "source-permit",
-      outcome: progress || ["complete", "incomplete", "output-limit", "late-accepted", "late-timeout", "delayed-source", "delayed-cancel", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "no-final", "saved-no-final", "saved-recovered"].includes(state) ? "confirmed" : "unknown" }]);
-    const archives = readdirSync(join(root, "diagnostics")).filter(name => name.startsWith("response-source-"));
-    const artifacts = archives.filter(name => existsSync(join(root, "diagnostics", name, "response-source.private.json")));
+    expect(receipts.slice(0, 1)).toEqual([{ id: "source-task", secret: "source-secret", permit: "source-permit",
+      outcome: progress || stalled || ["trimmed-url", "complete", "incomplete", "output-limit", "late-accepted", "late-timeout", "delayed-source", "delayed-cancel", "consumer-failed", "complete-dom", "foreign-dom", "delayed-dom-source", "partial-dom", "no-final", "saved-no-final", "saved-recovered"].includes(state) ? "confirmed" : "unknown" }]);
+    const archiveRoot = join(root, "diagnostics", "retained-v1");
+    const archives = existsSync(archiveRoot) ? readdirSync(archiveRoot).filter(name => name.startsWith("response-source-")) : [];
+    const artifacts = archives.filter(name => existsSync(join(archiveRoot, name, "response-source.private.json")));
     if (state === "cancelled") expect(archives).toEqual([]);
-    if (["incomplete", "output-limit", "duplicate-request", "disconnected", "consumer-failed", "foreign-dom", "partial-dom", "no-final", "saved-no-final", "progress-consumer"].includes(state)) {
+    if (stalled || ["incomplete", "output-limit", "duplicate-request", "disconnected", "consumer-failed", "foreign-dom", "partial-dom", "no-final", "saved-no-final", "progress-consumer"].includes(state)) {
       expect(artifacts).toHaveLength(1);
-      const artifact = JSON.parse(readFileSync(join(root, "diagnostics", artifacts[0]!, "response-source.private.json"), "utf8"));
+      const artifact = JSON.parse(readFileSync(join(archiveRoot, artifacts[0]!, "response-source.private.json"), "utf8"));
       expect(artifact.format).toBe("chatgpt-public-response-events");
       expect(artifact.binding.userMessageId).toBe("current-user");
       expect(artifact.summary.retained).toBeGreaterThan(0);
       expect(JSON.stringify(artifact)).not.toContain("Synthetic input");
     } else expect(artifacts).toEqual([]);
   } finally {
+    cancel.abort();
     clearTimeout(acceptanceTimer);
     clockRestore?.();
     if (dirname(resolve(root)) !== resolve(tmpdir()) || !basename(root).startsWith("web2harness-source-worker-")) throw Error("Unexpected fixture directory");

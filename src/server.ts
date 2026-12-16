@@ -1,6 +1,6 @@
 import { diagnosticContext, diagnosticEvent, diagnosticError, diagnosticReference } from "./diagnostics";
 import { abortWithDiagnostic, readInterruption } from "./interruption-diagnostics";
-import { chatGptWebTraceId, createChatGptWebAdapter } from "./adapters/chatgpt-web/adapter";
+import { chatGptWebTraceId, closeNativeSubagentLifecycle, createChatGptWebAdapter } from "./adapters/chatgpt-web/adapter";
 import { closeChatGptBrowserWorkers } from "./adapters/chatgpt-web/browser/browser-worker";
 import { closeTurnBrokers, TurnBroker } from "./adapters/chatgpt-web/tools/turn-broker";
 import { timingSafeEqual } from "node:crypto";
@@ -458,14 +458,27 @@ export async function modelsRequest(
 ): Promise<Response> {
   const cancelled = () => new Response(null, { status: 499 });
   if (clientSignal.aborted) return cancelled();
+  const catalogStarted = performance.now();
   let upstream: Response;
   let sent = false;
+  // Without a catalog Codex treats every Web model as unknown and silently falls back to default
+  // metadata. Authentication failures stay visible; only an unreachable service reuses the catalog.
+  const recalledCatalog = (failure: ModelCatalogFailure): Response | undefined => {
+    onFailure?.(failure);
+    const recalled = shared?.recall(req);
+    if (!recalled) return undefined;
+    diagnosticEvent("warning", "http.model_catalog_recalled", { stage: failure.stage, ageMs: recalled.ageMs });
+    return new Response(recalled.body, { status: 200, headers: { "content-type": "application/json", "x-web2harness-catalog": "recalled" } });
+  };
   const forward = (request: Request, markSent: () => void) => forwardNativeCodexRequest(request, "models", input => {
     markSent();
     return (fetchUpstream ?? fetchNativeCodex)(input);
   });
   try {
-    if (shared) {
+    const late = shared?.claimLate(req);
+    if (late !== undefined) {
+      upstream = new Response(late, { headers: { "x-web2harness-catalog": "late" } });
+    } else if (shared) {
       const result = await shared.fetch(req, forward);
       if (!result.ok) { sent = result.sent; throw result.error; }
       upstream = new Response([101, 204, 205, 304].includes(result.status) ? null : result.body.slice(0), {
@@ -474,17 +487,28 @@ export async function modelsRequest(
     } else upstream = await forward(req, () => { sent = true; });
   } catch (error) {
     if (clientSignal.aborted) return cancelled();
-    onFailure?.(modelCatalogFailure(sent ? "transport" : "request", error));
-    return formatErrorResponse(502, "upstream_error", error instanceof Error ? error.message : String(error));
+    const failure = modelCatalogFailure(sent ? "transport" : "request", error);
+    const recalled = sent ? recalledCatalog(failure) : (onFailure?.(failure), undefined);
+    if (!recalled) return formatErrorResponse(502, "upstream_error", error instanceof Error ? error.message : String(error));
+    upstream = recalled;
   }
   if (clientSignal.aborted) return cancelled();
   if (!upstream.ok) {
-    onFailure?.({ stage: "upstream" });
-    return upstream;
+    if (upstream.status < 500) {
+      onFailure?.({ stage: "upstream" });
+      return upstream;
+    }
+    const recalled = recalledCatalog({ stage: "upstream" });
+    if (!recalled) return upstream;
+    upstream = recalled;
   }
   let catalog: Record<string, unknown>;
   try {
-    catalog = augmentNativeModelCatalog(await upstream.json(), config, contextOverride?.());
+    const raw = await upstream.text();
+    catalog = augmentNativeModelCatalog(JSON.parse(raw), config, contextOverride?.());
+    if (!upstream.headers.has("x-web2harness-catalog")) {
+      shared?.remember(req, raw, Date.now(), upstream.status === 200 ? performance.now() - catalogStarted : 0);
+    }
   } catch (error) {
     if (clientSignal.aborted) return cancelled();
     onFailure?.(modelCatalogFailure("catalog", error));
@@ -1523,6 +1547,7 @@ export function startServer(
     nativeWs.closeAll();
     for (const ws of connectedSockets) if (!socketRoutes.has(ws)) ws.close(1001, "Responses server is shutting down");
     modelCatalogFetches.close();
+    closeNativeSubagentLifecycle();
     chatGptTurnSessions.clear();
     flushResponseState();
     shutdownPromise = (async () => {

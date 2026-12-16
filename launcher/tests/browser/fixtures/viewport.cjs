@@ -1,5 +1,6 @@
 const { app, BrowserWindow, WebContentsView } = require("electron");
 const { BrowserHost } = require("../../../electron/browser/browser-host.cjs");
+const { BrowserInputGuard } = require("../../../electron/browser/browser-input-guard.cjs");
 
 app.whenReady().then(async () => {
   const window = new BrowserWindow({ width: 1120, height: 760, show: false });
@@ -12,13 +13,25 @@ app.whenReady().then(async () => {
     bounds: { x: 280, y: 64, width: 840, height: 656 },
     visible: true, surfaceActive: true, authView: null,
     turnTabs: new Map(), selectedTabId: "second", closedTurnOwners: new Map(),
+    state: { zoomFactor: 1 }, userCancelledTurnOwners: new Set(), logger: { info() {}, error: console.error },
+    bindShellZoomShortcuts() {}, bindTurnContents() {},
+    async initializeTurnTab(tab) {
+      await tab.view.webContents.loadURL("about:blank");
+      tab.rendererReady = true;
+      tab.initializingSurface = false;
+    },
     syncPowerSaveBlocker() {}, snapshot() { return {}; }, writeDescriptor() {},
   });
   host.bindWindowVisibility();
+  host.inputGuard = new BrowserInputGuard(window, { logger: host.logger });
+  await host.inputGuard.ready;
+  host.focusRequests = 0;
+  const focus = host.inputGuard.focus.bind(host.inputGuard);
+  host.inputGuard.focus = () => { host.focusRequests++; focus(); };
   for (const id of ["first", "second"]) {
     const view = new WebContentsView({ webPreferences: { backgroundThrottling: false } });
     const tab = {
-      id, view, status: "running", rendererReady: false,
+      id, view, status: "running", interactionMode: "automatic", rendererReady: false,
       deviceEmulationDirty: true, deviceEmulationViewport: null,
     };
     host.turnTabs.set(id, tab);

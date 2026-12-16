@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { runInIsolatedNetworkProcess } from "../fixtures/isolated-network-process";
 import { createNativeWebSocketAdapter, createNativeWebSocketConnector, nativeWebSocketTarget, nativeWebSocketProxyFromEnv,
   type NativeWebSocketConnect, type NativeWebSocketEvents, type NativeWebSocketOptions,
   type NativeWebSocketPeer, type NativeWebSocketTarget } from "../../src/codex/native-websocket";
@@ -230,6 +231,8 @@ test("proxy policy is explicit, respects NO_PROXY and rejects unsupported/confli
 });
 
 test("actual connector uses the selected environment proxy instead of silently connecting directly", async () => {
+  if (await runInIsolatedNetworkProcess(import.meta.path,
+    "actual connector uses the selected environment proxy instead of silently connecting directly")) return;
   let direct = 0, proxied = 0;
   const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { proxied++; return new Response("synthetic proxy refusal", { status: 403 }); } });
   const destination = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { direct++; return new Response("unexpected direct route", { status: 403 }); } });
@@ -240,7 +243,7 @@ test("actual connector uses the selected environment proxy instead of silently c
       { message() {}, close() {}, error() {} }, abort.signal)).rejects.toThrow();
     expect(proxied).toBe(1); expect(direct).toBe(0);
   } finally { abort.abort(); await proxy.stop(true); await destination.stop(true); }
-});
+}, 25_000);
 
 test("prefill preserves upstream terminal context items without an extra empty-output restriction", async () => {
   const f = fixture(); f.send(create({ generate: false })); await until(() => f.upstream.length === 1);

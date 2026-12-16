@@ -28,7 +28,12 @@ export interface CodexContext {
   /** Lossless model input. Derived messages/tools below are runtime indexes, not a replacement. */
   source?: CodexSourceContext;
   /** Verified browser prefix; transport metadata, never part of the original Codex request. */
-  sourceContinuation?: { prefixItems: number; prefixHash: string };
+  sourceContinuation?: {
+    prefixItems: number;
+    prefixHash: string;
+    /** Source fields left out because the retained conversation already holds them byte-identical. */
+    unchanged?: readonly ("instructions" | "tools")[];
+  };
   systemPrompt?: string[];
   messages: CodexMessage[];
   tools?: CodexTool[];

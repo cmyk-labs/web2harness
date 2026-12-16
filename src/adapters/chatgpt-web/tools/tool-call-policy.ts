@@ -1,6 +1,13 @@
 import { toolIdentityKey, type CodexParsedRequest, type CodexRequestOptions, type CodexTool } from "../../../types";
 import type { BrokerToolRequest } from "./turn-broker";
 
+/** Prompt and recovery eligibility only. The original registry and batch policy still decide execution. */
+export function nativeCallsAvailable(parsed: CodexParsedRequest): boolean {
+  const choice = parsed.options.toolChoice;
+  return !parsed._compactionRequest && !!parsed.context.tools?.length && choice !== "none"
+    && !(typeof choice === "object" && "allowedTools" in choice && !choice.allowedTools.length);
+}
+
 /** Validate the entire batch before any call can be handed to Codex. */
 export function validateToolCallBatch(parsed: CodexParsedRequest, requests: readonly BrokerToolRequest[]): void {
   validateDeclaredToolCallBatch(parsed.context.tools ?? [], parsed.options, requests);

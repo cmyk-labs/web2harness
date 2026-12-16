@@ -60,11 +60,22 @@ export class ChatGptResponseStream {
   private source?: ChatGptResponseSource;
   private pending?: string[];
   private pendingBytes = 0;
+  private networkBytes = 0;
+  private unstreamedBytes = 0;
   private activation?: Promise<void>;
+  private activationState: "idle" | "pending" | "complete" | "failed" = "idle";
+  private observationBreakCount = 0;
+  private lastObservationBreak?: {
+    reason: "rebind" | "attach_failed";
+    pendingChunks: number;
+    pendingBase64Bytes: number;
+    activation: { status: "idle" | "pending" | "complete" | "failed" };
+  };
   private unavailable?: string;
   private invalid = false;
   private resumed = 0;
   private accepted = false;
+  private verifiedHeaders = false;
   private responseReceived = false;
   private status?: number;
   private finished = false;
@@ -86,8 +97,11 @@ export class ChatGptResponseStream {
   private get operationTimeoutMs() { return this.options.operationTimeoutMs ?? 120_000; }
 
   async attach(page: Page): Promise<void> {
-    if (this.prompt !== undefined) this.unavailable ??= "response_observation_rebound";
-    await this.detach();
+    if (this.prompt !== undefined) {
+      this.unavailable ??= "response_observation_rebound";
+      this.markObservationBreak("rebind");
+    }
+    await this.disconnectObservation();
     const generation = this.generation;
     this.errorPage = page;
     this.errorListener = () => { if (generation === this.generation && this.prompt !== undefined) this.pageExceptions++; };
@@ -138,8 +152,8 @@ export class ChatGptResponseStream {
           }
           this.requestId = event.requestId;
           this.finished = false; this.settling = false; this.transportFailed = false;
-          this.pending = undefined; this.activation = undefined; this.pendingBytes = 0;
           this.unavailable = undefined; this.resumed++;
+          this.subscribe(session, event.requestId, generation);
           return;
         }
         const inspected = inspectRequestBinding(event.request, this.prompt, this.expectedConversation);
@@ -151,6 +165,8 @@ export class ChatGptResponseStream {
         if (this.requestId) { this.unavailable = "response_request_ambiguous"; this.invalid = true; return; }
         this.requestId = event.requestId; this.binding = binding;
         this.source = new ChatGptResponseSource(binding, this.options.captureEvidence);
+        if (this.observationBreakCount) this.source.markEvidenceObservationGap();
+        this.subscribe(session, event.requestId, generation);
       });
       session.on("Network.responseReceived", event => {
         if (generation === this.generation) { const facts = this.traffic.get(event.requestId); if (facts) facts.status = event.response.status; }
@@ -163,19 +179,20 @@ export class ChatGptResponseStream {
         if (event.response.status !== 200 || !event.response.mimeType.includes("event-stream")) {
           this.unavailable = "response_transport_rejected"; this.invalid = true; return;
         }
-        this.pending = []; this.pendingBytes = 0;
-        this.activation = withChatGptBrowserObservationTimeout(
-          session.send("Network.streamResourceContent", { requestId: event.requestId }), this.operationTimeoutMs).then(result => {
-          if (generation !== this.generation || event.requestId !== this.requestId) return;
-          this.consume(result.bufferedData);
-          for (const chunk of this.pending ?? []) this.consume(chunk);
-          this.pending = undefined;
-        }).catch(() => {
-          if (generation === this.generation && event.requestId === this.requestId) this.unavailable = "response_stream_unavailable";
-        });
+        this.verifiedHeaders = true;
+        this.drainPending();
       });
       session.on("Network.dataReceived", event => {
-        if (generation !== this.generation || event.requestId !== this.requestId || !event.data) return;
+        if (generation !== this.generation || event.requestId !== this.requestId || (this.responseReceived && !this.verifiedHeaders) || this.finished) return;
+        if (event.dataLength > 0) this.networkBytes += event.dataLength;
+        if (!event.data) {
+          // CDP reports the decoded length even when the initial buffer was evicted.
+          if (event.dataLength > 0) {
+            if (this.activationState === "pending") this.unstreamedBytes += event.dataLength;
+            else this.source?.markEvidenceObservationGap();
+          }
+          return;
+        }
         if (this.pending) {
           if ((this.pendingBytes += event.data.length) > 4_000_000) {
             this.unavailable = "response_stream_size_limit"; this.pending = []; return;
@@ -198,7 +215,40 @@ export class ChatGptResponseStream {
         void this.completeTransport(session, event.requestId, generation, true);
       });
       await withChatGptBrowserObservationTimeout(session.send("Network.enable", { maxPostDataSize: 2_000_000 }), this.operationTimeoutMs);
-    } catch { this.unavailable ??= "response_observer_unavailable"; await this.detach(); }
+    } catch {
+      this.unavailable ??= "response_observer_unavailable";
+      if (this.prompt !== undefined) this.markObservationBreak("attach_failed");
+      await this.disconnectObservation();
+    }
+  }
+
+  // Subscribe once the owned request is bound. Blink can evict the first bytes
+  // before responseReceived. Keep projection gated on successful SSE headers.
+  private subscribe(session: CDPSession, requestId: string, generation: number): void {
+    this.responseReceived = false; this.verifiedHeaders = false; this.status = undefined;
+    this.pending = []; this.pendingBytes = 0; this.networkBytes = 0; this.unstreamedBytes = 0;
+    this.activationState = "pending";
+    this.activation = withChatGptBrowserObservationTimeout(
+      session.send("Network.streamResourceContent", { requestId }), this.operationTimeoutMs).then(result => {
+      if (generation !== this.generation || requestId !== this.requestId) return;
+      if (this.unstreamedBytes > Buffer.byteLength(result.bufferedData, "base64")) this.source?.markEvidenceObservationGap();
+      if (result.bufferedData) this.pending?.unshift(result.bufferedData);
+      this.activationState = "complete";
+      this.drainPending();
+    }).catch(() => {
+      if (generation === this.generation && requestId === this.requestId && !this.invalid) {
+        this.activationState = "failed";
+        this.unavailable = "response_stream_unavailable";
+      }
+    });
+  }
+
+  private drainPending(): void {
+    // A second matching POST blocks delivery. It does not revoke the first
+    // request's verified headers or its diagnostic evidence.
+    if (!this.verifiedHeaders || this.activationState !== "complete") return;
+    for (const chunk of this.pending ?? []) this.consume(chunk);
+    this.pending = undefined;
   }
 
   private async readSavedConversation(session: CDPSession, requestId: string, generation: number): Promise<void> {
@@ -239,9 +289,13 @@ export class ChatGptResponseStream {
         if (generation !== this.generation || requestId !== this.requestId) return;
         if (typeof body.body !== "string" || body.body.length > 24 * 1024 * 1024) throw Error("Response body unavailable");
         const bytes = Buffer.from(body.body, body.base64Encoded ? "base64" : "utf8");
-        if (bytes.length > 16 * 1024 * 1024) throw Error("Response body unavailable");
+        // CDP can transcode a completed text body with the wrong charset.
+        if (bytes.length > 16 * 1024 * 1024 || (this.networkBytes > 0 && bytes.length !== this.networkBytes)) {
+          throw Error("Response body unavailable");
+        }
         this.source?.clearEvidence();
         this.source = new ChatGptResponseSource(this.binding, this.options.captureEvidence);
+        if (this.observationBreakCount) this.source.markEvidenceObservationGap();
         this.bodyFallback = true;
         this.unavailable = undefined;
         this.source.push(bytes); this.source.finish(); this.refreshAccepted();
@@ -263,18 +317,34 @@ export class ChatGptResponseStream {
     this.prompt = prompt; this.expectedConversation = conversationId;
   }
   private consume(base64: string): void {
-    if (base64.length > 4_000_000) { this.unavailable = "response_stream_size_limit"; return; }
-    this.source?.push(Buffer.from(base64, "base64")); this.refreshAccepted();
+    // CDP may return all buffered bytes at once. Decode in aligned bounded chunks;
+    // the SSE decoder, not an arbitrary CDP chunk length, owns event admission.
+    const chunk = 64 * 1024;
+    for (let offset = 0; offset < base64.length; offset += chunk) {
+      this.source?.push(Buffer.from(base64.slice(offset, offset + chunk), "base64"));
+    }
+    this.refreshAccepted();
   }
   private refreshAccepted(): void {
     if (!this.unavailable && this.status === 200 && this.source?.facts().inputBound) this.accepted = true;
   }
   submissionAccepted(): boolean { return this.accepted; }
+  /** A transport error is not a final answer. The site's own resume can still take over.
+   * A failed projection on an open stream must not start a timer during generation. */
+  recoveryKind(): "network" | "unconfirmed" | undefined {
+    if (this.requestId && !this.finished && !this.unavailable) return undefined;
+    const result = this.result();
+    if (result.state !== "rejected" || responseSourceBlocksFallback(result)) return undefined;
+    return result.reason === "response_transport_incomplete" || result.reason === "response_stream_incomplete"
+      || (this.transportFailed && result.reason === "response_stream_unavailable")
+      ? "network" : "unconfirmed";
+  }
   lifecycle() { return this.invalid ? { state: "failed" as const } : this.source?.lifecycle() ?? { state: "unknown" as const }; }
   result(): ChatGptResponseSourceResult {
     const projection = this.source?.result();
-    if (projection && responseSourceBlocksFallback(projection)) return projection;
+    if (projection?.state === "rejected" && responseSourceBlocksFallback(projection)) return projection;
     if (this.invalid) return { state: "rejected", reason: this.unavailable!, kind: "invalid" };
+    if (projection?.state === "incomplete" && !this.unavailable && !this.transportFailed) return projection;
     if (this.readbackResult) return this.readbackResult;
     if (projection?.state === "complete") return projection;
     if (this.unavailable) return { state: "rejected", reason: this.unavailable, kind: "unavailable" };
@@ -286,6 +356,7 @@ export class ChatGptResponseStream {
     responseReceived: this.responseReceived, status: this.status, accepted: this.accepted, finished: this.finished, resumed: this.resumed,
     reason: this.unavailable, transportFailed: this.transportFailed, bodyRecoveryAttempted: this.bodyRecoveryAttempted,
     projection: this.source?.facts(), readbackCount: this.readbackCount,
+    observationBreakCount: this.observationBreakCount, lastObservationBreak: this.lastObservationBreak,
     traffic: [...this.traffic.values()], droppedTraffic: this.droppedTraffic, pageExceptions: this.pageExceptions }; }
   /** Private artifact, never normal logs. Export once on failure BEFORE detach. Default off.
    * The worker owns private-file policy/lifecycle; this observer performs no filesystem writes.
@@ -296,8 +367,21 @@ export class ChatGptResponseStream {
     return artifact ? { ...artifact, observation, bodyFallback: this.bodyFallback, savedReadback: this.readbackResult } : undefined;
   }
   async detach(): Promise<void> {
-    this.generation++;
     this.source?.clearEvidence();
+    await this.disconnectObservation();
+  }
+  private markObservationBreak(reason: "rebind" | "attach_failed"): void {
+    // Diagnostics only: never retain undecoded buffers or change source/transport authority.
+    this.observationBreakCount = Math.min(Number.MAX_SAFE_INTEGER, this.observationBreakCount + 1);
+    this.lastObservationBreak = { reason, pendingChunks: this.pending?.length ?? 0,
+      pendingBase64Bytes: this.pending?.reduce((bytes, chunk) => bytes + chunk.length, 0) ?? 0,
+      activation: { status: this.activationState } };
+    this.source?.markEvidenceObservationGap();
+  }
+  private async disconnectObservation(): Promise<void> {
+    // Rebinding (including failed attach) keeps the bounded, redacted evidence exportable.
+    // Only final detach or takeEvidence retires it; old CDP callbacks remain fenced out.
+    this.generation++;
     if (this.errorPage && this.errorListener) this.errorPage.off("pageerror", this.errorListener);
     this.errorPage = undefined; this.errorListener = undefined;
     const session = this.session; this.session = undefined;

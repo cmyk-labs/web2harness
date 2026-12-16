@@ -1279,6 +1279,8 @@ test("standalone native image generation and edits preserve their upstream proto
 });
 
 test("authenticated shutdown requires a verified idle drain", async () => {
+  const { runInIsolatedNetworkProcess } = await import("../fixtures/isolated-network-process");
+  if (await runInIsolatedNetworkProcess(import.meta.path, "authenticated shutdown requires a verified idle drain")) return;
   const config = { ...defaultConfig("browser-only"), port: 0 };
   const server = startServer(config);
   const endpoint = `http://127.0.0.1:${server.port}`;

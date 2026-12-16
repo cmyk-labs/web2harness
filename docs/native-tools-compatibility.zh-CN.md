@@ -169,7 +169,7 @@ Web `generate:false` 先校验并保留完整展开输入，再返回带可用 I
 
 若仍需客户端工具结果或审批，已接受的 steering 保持待处理并发出 `response.steer.pending`。调用方须在同一连接／通道上，通过匹配的显式 `response.create` 提交所需结果／决定；系统仅将已接受的 steering 前置一次，该显式续接保留其自身设置。不要重复发送已接受的 steer、重做工具或制造审批。后继启动前失败通过 `response.steer.failed` 报告。识别 hosted 待审批结构，不表示已实现该 hosted 工具。
 
-当前官方 [Responses WebSocket](https://developers.openai.com/api/docs/guides/websocket-mode) 与 [steering](https://developers.openai.com/api/docs/guides/steering) 契约记录 create／steer，没有已核实的 Realtime 式 `response.cancel` 客户端事件。此前将缺少取消帧列为兼容缺口的说法现予更正：不应以虚构事件作为等价要求。断开归属连接会取消该连接的工作；原生精确轮次 interrupt 是独立的身份／授权路径，后台 HTTP 取消也属另一契约。Web 后台／非流式生成及更早边界的Web steering仍不支持。
+当前官方 [Responses WebSocket](https://developers.openai.com/api/docs/guides/websocket-mode) 与 [steering](https://developers.openai.com/api/docs/guides/steering) 契约记录 create／steer，没有已核实的 Realtime 式 `response.cancel` 客户端事件。此前将缺少取消帧列为兼容缺口的说法现予更正：不应以虚构事件作为等价要求。断线结束该连接的响应观察者及排队通道。自动 Web 轮次保留同一已接受的浏览器执行和交付日志以支持重连，而不是重新发送；仅断线不能证明浏览器物理取消。原生精确轮次 interrupt 是独立的身份／授权路径，会发起归属任务的取消；其确认不证明物理结算，资源归属保留到清理完成。验收须观察 interrupted 终态及活动归属数归零，再验证新请求。终止 CLI 进程不能替代该 interrupt 验收。后台 HTTP 取消也属另一契约。Web 后台／非流式生成及更早边界的Web steering仍不支持。
 
 共享服务器 fixture 覆盖作用域历史、通道及等待工具结果的 steering。真实 CLI resume、interrupt 和恢复通过，HTTP 回退为零；共享组件验收通过公开 PDF 读取、独立通道预填及一次自然边界 steering 后继。见[验证范围](#evidence)。原失败运行继续保留，不据此宣称更早边界 steering、上游缓存／协议等价或原生逐 Token 模型流。
 
@@ -191,7 +191,7 @@ Web `generate:false` 先校验并保留完整展开输入，再返回带可用 I
 | 可选的清理前公开交付证据及有界WebSocket故障诊断 | 来源／交付／DOM正文及续接事实独立记录，不参与交付校验。首次真实测试的嵌套卡片缺陷已修复；后续已接受轮次没有新助手／来源事件，随后出现ERR_NETWORK_CHANGED，是否同源尚未证实。历史正文缺失／发送未知问题未宣称根治。 |
 | 先正常完成再提取最终正文；公开响应还原与有条件完整DOM读取分别提供有效性结果 | 已支持fallback v1及已知代码引用。虚拟代码视口、缺目标的引用和未知语义组件不能充当完整回答；历史失败原流仍缺失。 |
 | 单次触发 Send，加有界只读迟到回执核对 | 初次观察／发送阶段失败后最多30秒，仅有唯一匹配请求、HTTP 200、绑定输入的接受回执且来源身份完整时，才能确认原提交。不再次点击、重载、重绑定或重发；历史发送未知根因仍未证明。 |
-| 立即报告 `queue_blocked_<reason>` 并保留已知暂停来源 | 发送未知时的全局保护仍存在，不等于实现自动任务隔离或后台恢复。 |
+| 未发送任务有界等待，携带 `queue_blocked_<reason>` 并保留已知暂停来源 | 发送未知时的全局保护仍存在，不等于实现自动任务隔离或后台恢复。 |
 
 2026-10-20恢复成功的任务保留557字符最终回答，含表格、TypeScript和Mermaid；公开来源、实际交付与Codex最终输出逐字一致，4轮网页回复均有完整来源／交付证据。这不能追溯解释此前未完整留证的缺Mermaid观察，也不能证明本次未发生的自动续接行为。原生验收还保留一条本机PowerShell profile／语言模式警告：读取退出0并返回准确夹具内容，没有修改系统profile。
 

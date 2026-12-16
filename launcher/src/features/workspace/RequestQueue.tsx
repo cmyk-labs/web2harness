@@ -47,6 +47,7 @@ const labels: Record<string, [string, string]> = {
 const deliveryLabels: Record<string, [string, string]> = {
   validation_failed: ["原生回复校验失败", "Native reply validation failed"],
   response_written: ["响应已写出", "Response written"],
+  response_incomplete: ["已保留未完成回复", "Incomplete reply preserved"],
   write_failed: ["响应写出失败", "Response write failed"],
   delivery_failed: ["原生回复交付失败", "Native reply delivery failed"],
 };
@@ -169,7 +170,9 @@ export function RequestQueue({ api, snapshot, navigate }: WorkspaceProps) {
       <div className="queue-feedback" role="status">{confirmWaiting ? <div className="queue-actions"><span>{t("取消全部排队任务？正在执行的任务不受影响。", "Cancel all waiting tasks? Running tasks will continue.")}</span><Button onClick={() => void control("cancel-waiting")}>{t("确认取消", "Confirm")}</Button><Button onClick={() => setConfirmWaiting(false)}>{t("返回", "Back")}</Button></div> : error || loadError || (typeof notice === "string" ? notice : t(notice.zh, notice.en))}</div>
       <div className="queue-table-scroll"><table className="queue-table"><thead><tr>{[t("状态", "State"), t("Codex 会话／任务", "Codex session / task"), t("模型", "Model"), t("等待时长", "Wait"), t("执行时长", "Run"), t("操作", "Action")].map(label => <th key={label}>{label}</th>)}</tr></thead><tbody>
         {available && !loadError && page?.items.map(item => <tr key={item.id}><td>{t(...labels[item.state])}
-          {item.state === "succeeded" && item.mode === "native-tools" && <small title={t("写出仅表示响应回调已返回，不代表 Codex 已接收或执行工具。", "Written means the response callback returned; it does not confirm Codex receipt or tool execution.")}>
+          {item.mode === "native-tools" && (item.state === "succeeded" || item.nativeDelivery) && <small title={item.nativeDelivery?.deliveryState === "response_incomplete"
+            ? t("已保留可核实的部分正文，回答尚未完成。", "Verified partial text was preserved; the answer is still incomplete.")
+            : t("写出仅表示响应回调已返回，不代表 Codex 已接收或执行工具。", "Written means the response callback returned; it does not confirm Codex receipt or tool execution.")}>
             {item.nativeDelivery && deliveryLabels[item.nativeDelivery.deliveryState]
               ? t(...deliveryLabels[item.nativeDelivery.deliveryState]) : t("交付未确认", "Delivery unconfirmed")}
           </small>}
@@ -178,7 +181,7 @@ export function RequestQueue({ api, snapshot, navigate }: WorkspaceProps) {
           {item.sendFailureScope === "task" && <small title={t("发送结果仍未知；只隔离当前任务，页面清理完成前仍占用名额。不会自动重发。", "The send outcome remains unknown. Only this task is isolated; its slot remains occupied until page cleanup completes. No automatic resend.")}>
             {t("当前任务隔离", "Task isolated")}
           </small>}
-          {item.state === "failed" && item.sendAttemptedAt === undefined && (item.reason === "send_outcome_unknown" || item.reason?.startsWith("queue_blocked_"))
+          {(item.state === "queued" || item.state === "failed") && item.sendAttemptedAt === undefined && (item.reason === "send_outcome_unknown" || item.reason?.startsWith("queue_blocked_"))
             && <small>{t("未发送：队列已暂停", "Not sent: dispatch paused")}</small>}
           {item.retryAttempt !== undefined && <small className="muted">{t("恢复尝试", "Recovery attempt")} {item.retryAttempt}</small>}{(item.cooldownUntil ?? 0) > Date.now() && <small>{t("冷却等待", "Cooldown")} {Math.ceil((item.cooldownUntil! - Date.now()) / 1000)}s</small>}</td><td title={item.groupId}>{sessionLabel(item.groupId)}<small className="muted" title={item.id}>{item.id.slice(0, 12)}{item.reason ? ` · ${item.reason}` : ""}</small></td><td>{item.model}<small className="muted">{item.effort || "-"}</small></td><td>{duration(item.waitMs)}</td><td>{duration(item.runMs)}</td><td><Button onClick={() => { openRequestLogs(item.id); navigate("diagnostics"); }}>{t("日志", "Logs")}</Button>{["queued", "preparing", "running", "waiting-user", "waiting-tools"].includes(item.state) ? <Button disabled={working} onClick={() => void control("cancel", item.id)}>{item.state === "queued" ? t("取消", "Cancel") : t("停止", "Stop")}</Button> : "-"}</td></tr>)}
         {(!available || !page || loadError || page.items.length === 0) && <tr><td colSpan={6}>{error || loadError ? t("无法读取任务，请刷新重试。", "Unable to read tasks. Refresh to retry.") : !available ? summary(status, error, t) : !page ? t("正在读取…", "Loading…") : query.search || query.groupId ? t("没有符合筛选条件的任务", "No tasks match these filters") : t("暂无任务", "No tasks")}</td></tr>}

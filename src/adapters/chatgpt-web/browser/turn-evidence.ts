@@ -11,6 +11,17 @@ export function conversationRequest(request: Pick<Request, "url" | "method">): b
   } catch { return false; }
 }
 
+/** A failed fetch that the page did not cancel itself, with no stream reaching its terminator.
+ * The fetch abort a page issues after a finished response is not a network failure.
+ */
+export function chatGptGenerationTransportFailed(
+  transport: { events: ReadonlyArray<{ resourceKind: string; event: string; networkFailure?: string }> },
+  stream: { streams: ReadonlyArray<{ done: boolean }> },
+): boolean {
+  return !stream.streams.some(item => item.done) && transport.events.some(event => event.resourceKind === "conversation"
+    && event.event === "failed" && event.networkFailure !== undefined && event.networkFailure !== "aborted");
+}
+
 /** Per-owned-page transport facts. No URL, body, headers, arbitrary error strings, or hidden reasoning. */
 export class ChatGptTurnEvidence {
   private page?: Page;

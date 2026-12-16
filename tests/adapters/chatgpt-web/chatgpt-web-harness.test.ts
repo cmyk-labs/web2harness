@@ -444,7 +444,7 @@ describe("ChatGPT outer-native harness v4", () => {
     }
   });
 
-  test.each(["web", "standard"] as const)("%s budget admission decides whether an outgrown conversation is replaced", async budget => {
+  test.each(["web", "standard"] as const)("%s budget keeps the conversation of the compaction epoch", async budget => {
     const provider: CodexProviderConfig = {
       adapter: "chatgpt-web",
       baseUrl: `browser://conversation-budget-${budget}`,
@@ -469,7 +469,7 @@ describe("ChatGPT outer-native harness v4", () => {
     });
     const namespace = chatGptWebExecutionNamespace(provider);
     const outgrown = chatGptConversationKey(request, namespace)!;
-    // The previous visible answer alone exceeds the web-safe compaction threshold.
+    // Codex compaction bounds the conversation; a large one is not replaced underneath the task.
     rememberRetainedConversationSource(request, namespace, outgrown, { answer: "alpha ".repeat(100_000) });
     const sessions = new ChatGptTurnSessions();
     const owner = `${namespace}:${chatGptThreadOwnershipKey(request)}`;
@@ -494,20 +494,62 @@ describe("ChatGPT outer-native harness v4", () => {
       await expect(createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers() }, () => {}))
         .rejects.toThrow("retention admission observed");
       expect(admission).toHaveBeenCalledTimes(1);
-      if (budget === "web") {
-        expect(admittedKey).toMatch(/^[a-f0-9]{64}$/);
-        expect(admittedKey).not.toBe(outgrown);
-        expect(released).toBe(1);
-        expect(old.conversationKey()).toBeUndefined();
-      } else {
-        expect(admittedKey).toBe(outgrown);
-        expect(released).toBe(0);
-        expect(old.conversationKey()).toBe(outgrown);
-      }
+      expect(admittedKey).toBe(outgrown);
+      expect(released).toBe(0);
+      expect(old.conversationKey()).toBe(outgrown);
     } finally {
       admission.mockRestore();
       sessions.clear();
     }
+  });
+
+  test.each([["web", true], ["standard", false]] as const)("%s budget usage follows the held conversation=%s", async (budget, follows) => {
+    const provider: CodexProviderConfig = {
+      adapter: "chatgpt-web",
+      baseUrl: `browser://conversation-usage-${budget}`,
+      chatgptWeb: {
+        ...toolCapabilities,
+        localToolsEnabled: false,
+        nativeToolsEnabled: true,
+        contextBudget: budget,
+        browserHost: "launcher",
+        browserHostDescriptorPath: join(tempRoot, `conversation-usage-${budget}.json`),
+        runtimeParameters: DEFAULT_RUNTIME_PARAMETERS,
+        brokerSocketPath: brokerTestEndpoint(`conversation-usage-${budget}-${process.pid}`),
+      },
+    };
+    const request = parseRequest({
+      model: CHATGPT_WEB_MODEL_ID, reasoning: { effort: "high" }, stream: true,
+      client_metadata: { "x-codex-turn-metadata": JSON.stringify({ thread_id: `thread_usage_${budget}`, turn_id: "turn_usage" }) },
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: environmentXml }], internal_chat_message_metadata_passthrough: { turn_id: "turn_usage" } },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "Inspect the project" }], internal_chat_message_metadata_passthrough: { turn_id: "turn_usage" } },
+      ],
+    });
+    const namespace = chatGptWebExecutionNamespace(provider);
+    const worker = ChatGptBrowserWorker.forProvider(provider);
+    const originalRun = worker.run.bind(worker);
+    (worker as unknown as { run: (turn: BrowserTurn) => Promise<string> }).run = async turn => {
+      const prepared = await turn.prepare();
+      prepared.release();
+      rememberRetainedConversationSource(request, namespace, chatGptConversationKey(request, namespace)!, { answer: "alpha ".repeat(100_000) });
+      const answer = "beta ".repeat(50_000);
+      turn.onTextDelta(answer);
+      return answer;
+    };
+    const events: AdapterEvent[] = [];
+    try {
+      await createChatGptWebAdapter(provider).runTurn!(request, { headers: new Headers() }, event => { events.push(event); });
+    } finally {
+      (worker as unknown as { run: typeof originalRun }).run = originalRun;
+    }
+    const done = events.find(event => event.type === "done") as Extract<AdapterEvent, { type: "done" }>;
+    expect(done.usage!.inputTokens > 100_000).toBe(follows);
+    // The previous 100k-token answer is part of the page input. This round's
+    // 50k-token answer belongs only to output, even when the page sets the floor.
+    expect(done.usage!.inputTokens).toBeLessThan(follows ? 130_000 : 30_000);
+    expect(done.usage!.outputTokens).toBeGreaterThan(49_000);
+    expect(done.usage!.totalTokens).toBe(done.usage!.inputTokens + done.usage!.outputTokens);
   });
 
   test.each([false, true])("sequential native messages honor fresh conversation mode=%s", async freshConversation => {
@@ -3327,7 +3369,8 @@ describe("ChatGPT outer-native harness v4", () => {
     } finally { worker.run = originalRun; chatGptTurnSessions.clear(); await broker.close(); }
   });
 
-  for (const code of ["chatgpt_empty_response", "chatgpt_assistant_turn_missing", "chatgpt_dom_unresponsive", "chatgpt_response_timeout"] as const)
+  for (const code of ["chatgpt_empty_response", "chatgpt_assistant_turn_missing", "chatgpt_dom_unresponsive", "chatgpt_response_timeout",
+    "chatgpt_request_network_failed", "chatgpt_completion_unconfirmed", "launcher_cdp_endpoint_unavailable", "launcher_cdp_attach_failed"] as const)
   test(`accepted ${code} keeps its cause and replays without another Web submission`, async () => {
     const socketPath = brokerTestEndpoint("response-cause-" + code + Date.now());
     const provider: CodexProviderConfig = { adapter: "chatgpt-web", baseUrl: "browser://response-cause-" + code + Date.now(),

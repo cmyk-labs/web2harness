@@ -696,7 +696,7 @@ export async function runChatGptMcpServer(options: {
         description: "Send the complete answer back to the connected Codex request after its work is finished. For compaction, send the requested compacted summary.",
         inputSchema: {
           request_id: turnTokenSchema,
-          final_answer: z.string().min(1).max(5_000_000),
+          final_answer: z.string().min(1),
         },
         outputSchema: {
           completed: z.literal(true),

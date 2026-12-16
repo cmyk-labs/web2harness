@@ -1,3 +1,4 @@
+import { uploadNames, type UploadIdentity } from "./attachment-name";
 // Adapted from miuuyy/codex-chatgpt-web 0486509, f137c2f and cdfceafd (MIT; see LICENSES).
 import type { Page } from "playwright-core";
 import { StringDecoder } from "node:string_decoder";
@@ -28,7 +29,7 @@ export class ChatGptAttachmentObservationError extends ChatGptWebAdapterError {
 }
 
 /** Observe only processing requests for files attached by this turn, on its owned frame. */
-export async function observeChatGptAttachmentUploads(page: Page, names: string[]) {
+export async function observeChatGptAttachmentUploads(page: Page, inputs: readonly (UploadIdentity | string)[]) {
   let abandoned = false;
   const opening = page.context().newCDPSession(page).then(async session => {
     if (abandoned) {
@@ -43,7 +44,8 @@ export async function observeChatGptAttachmentUploads(page: Page, names: string[
     await withChatGptBrowserObservationTimeout(session.detach(), 30_000).catch(() => {});
     throw error;
   });
-  const expected = new Set(names);
+  const expected = new Set(inputs.map(input => typeof input === "string" ? input : input.name));
+  const resolveName = uploadNames(inputs);
   const completed = new Set<string>();
   const creations = new Map<string, string>();
   const streams = new Map<string, { name: string; fileId?: string; decoder: StringDecoder; pending: string;
@@ -164,21 +166,22 @@ export async function observeChatGptAttachmentUploads(page: Page, names: string[
       || /^\/backend-api\/files\/upload_reservations\/[^/]+\/claim_and_finish$/.test(url.pathname))) return;
     let body;
     try { body = JSON.parse(event.request.postData ?? ""); } catch { return; }
-    if (!expected.has(body?.file_name)) return;
-    const file = files.get(body.file_name)!;
-    if (file.failure || completed.has(body.file_name)) return;
+    const name = resolveName(body?.file_name);
+    if (!name) return;
+    const file = files.get(name)!;
+    if (file.failure || completed.has(name)) return;
     const observation = file.observation;
     if (creation) {
       observation.state.creationObserved = true; observation.note("creation_requested");
-      creations.set(event.requestId, body.file_name); return;
+      creations.set(event.requestId, name); return;
     }
     const fileId = typeof body.file_id === "string" ? body.file_id : undefined;
     if (fileId && file.fileId && fileId !== file.fileId) {
-      unconfirmed(body.file_name, "processing identity changed within one upload attempt"); return;
+      unconfirmed(name, "processing identity changed within one upload attempt"); return;
     }
     file.fileId ??= fileId;
     observation.state.processingObserved = true; observation.note("processing_requested");
-    streams.set(event.requestId, { name: body.file_name, fileId, decoder: new StringDecoder("utf8"), pending: "", buffered: [], reads: 0 });
+    streams.set(event.requestId, { name: name, fileId, decoder: new StringDecoder("utf8"), pending: "", buffered: [], reads: 0 });
   };
   const onResponse = (event: any) => {
     const creation = creations.get(event.requestId);

@@ -6,6 +6,41 @@ import { ChatGptMarkdownBuffer } from "../../../../src/adapters/chatgpt-web/mark
 import { readChatGptResponseDom, disposeChatGptResponseDom, type ChatGptResponseDomCache } from "../../../../src/adapters/chatgpt-web/browser/response-dom";
 import { CHATGPT_ASSISTANT_TURN_SELECTOR, CHATGPT_ANSWER_ROOT_SELECTOR, readUnverifiedAnswerText } from "../../../../launcher/shared/chatgpt-answer-dom.cjs";
 
+// Ported from miuuyy/codex-chatgpt-web 1be1e97c049b (#948). A single remounted
+// historical group can falsely acknowledge Send; several instead cause false ambiguity.
+test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER).each([1, 3])("observed history cannot acknowledge Send after helper replacement (%i groups)", async count => {
+  const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
+  try {
+    const page = await browser.newPage();
+    const group = (id: string) => `<div data-turn-key="${id}"><div data-user-message-bubble>${id}</div><div data-conversation-role="assistant">ACK</div></div>`;
+    const old = Array.from({ length: count }, (_, i) => group(`old-${i}`)).join("");
+    await page.setContent(`<main>${old}</main>`);
+    const first = Object.create(ChatGptBrowserWorker.prototype) as any;
+    await first.submissionDomState(page);
+    await page.locator("main").evaluate(node => { node.replaceChildren(); });
+    const second = Object.create(ChatGptBrowserWorker.prototype) as any;
+    const baseline = await second.captureSubmissionBaseline(page, "Next request");
+    const frozen = [...baseline.initialTurnIdentities];
+    await page.locator("main").evaluate((node, html) => { node.innerHTML = html; }, old);
+    expect(await second.currentSubmissionEvidence(page, baseline)).toBeUndefined();
+    expect(await second.currentSubmissionEvidence(page, baseline)).toBeUndefined(); // revision-cache hit
+    expect(await second.currentSubmissionAnswerText(page, baseline)).toBe("");
+    await page.locator("main").evaluate((node, html) => node.insertAdjacentHTML("beforeend", html), group("new-request"));
+    expect(await second.currentSubmissionEvidence(page, baseline)).toBe("user_turn");
+    expect(baseline.acceptedUserIdentity).toBe("group:user:new-request");
+    expect((await second.waitForNewAssistantTurn(page, baseline, Date.now() + 2000)).identity).toBe("group:assistant:new-request");
+    await page.locator("main").evaluate((node, html) => node.insertAdjacentHTML("beforeend", html), group("competing-request"));
+    await expect(second.currentSubmissionEvidence(page, baseline)).rejects.toThrow("2 new conversation turns");
+    expect(baseline.initialTurnIdentities).toEqual(frozen);
+    // A real new document must not inherit another document's historical identities.
+    await page.goto("about:blank");
+    await page.setContent("<main></main>");
+    const fresh = await second.captureSubmissionBaseline(page, "Next request");
+    await page.locator("main").evaluate((node, html) => { node.innerHTML = html; }, group("old-0"));
+    expect(await second.currentSubmissionEvidence(page, fresh)).toBe("user_turn");
+  } finally { await browser.close(); }
+}, 15_000);
+
 test.skipIf(!process.env.CHATGPT_DOM_TEST_BROWSER)("DOM observers belong to their task and absent roots never reuse cached content", async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHATGPT_DOM_TEST_BROWSER, headless: true });
   try {

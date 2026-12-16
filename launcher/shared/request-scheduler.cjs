@@ -40,7 +40,7 @@ function canIsolateNativeSend(proof, mode, ownsResource) {
 
 function sharedQueueFailure(reason) {
   if (reason === "rate_limit_exceeded") return "account_rate_limited";
-  if (reason === "chatgpt_sign_in_required") return "browser_unavailable";
+  if (reason === "chatgpt_sign_in_required" || reason === "chatgpt_session_expired") return "browser_unavailable";
   return undefined;
 }
 
@@ -86,12 +86,24 @@ class RequestScheduler {
           }
           this.jobs.delete(id);
           this.event("queue.receipt_expired");
-        } else if (job.state === "queued" && this.pausedReason && this.pausedReason !== "user") {
-          const reason = this.pausedReason;
-          job.blockedBy = { reason, ...(this.pauseSources.has(reason) ? { requestId: this.pauseSources.get(reason) } : {}) };
-          this.terminal(job, "failed", `queue_blocked_${reason}`);
-        } else if (job.state === "queued" && now >= job.deadlineMonotonic) {
-          this.terminal(job, "timed-out", "queue_wait_timeout");
+        } else if (job.state === "queued") {
+          // A pause is not evidence that an unsent task failed. Keep the same bounded
+          // waiter, bytes and original deadline; only explicit recovery enables dispatch.
+          if (now >= job.deadlineMonotonic) {
+            this.terminal(job, "timed-out", "queue_wait_timeout");
+          } else if (this.pausedReason && this.pausedReason !== "user") {
+            const reason = this.pausedReason;
+            const requestId = this.pauseSources.get(reason);
+            if (job.blockedBy?.reason !== reason || job.blockedBy?.requestId !== requestId) {
+              job.blockedBy = { reason, ...(requestId ? { requestId } : {}) };
+              job.reason = `queue_blocked_${reason}`;
+              this.event("queue.blocked", job);
+            }
+          } else if (job.blockedBy) {
+            delete job.blockedBy;
+            delete job.reason;
+            this.event("queue.unblocked", job);
+          }
         }
       }
       const liveGroups = new Set([...this.jobs.values()].map(job => job.groupId));
@@ -300,10 +312,13 @@ class RequestScheduler {
   // reopen a receipt, or claim that the client received/executed a native tool call.
   setNativeDelivery(id, lease, update) {
     const job = this.jobs.get(id);
-    if (!lease || job?.lease !== lease || job.state !== "succeeded" || job.mode !== "native-tools") {
+    const incomplete = job?.state === "failed" && job.reason === "chatgpt_output_limit";
+    if (!lease || job?.lease !== lease || (job.state !== "succeeded" && !incomplete) || job.mode !== "native-tools") {
       throw schedulingError("queue_delivery_owner_invalid", "Native delivery requires the settled browser owner");
     }
-    if (!update || !["validation_failed", "response_written", "write_failed", "delivery_failed"].includes(update.deliveryState)
+    if (!update || !["validation_failed", "response_written", "response_incomplete", "write_failed", "delivery_failed"].includes(update.deliveryState)
+      || (incomplete && !["response_incomplete", "write_failed", "delivery_failed"].includes(update.deliveryState))
+      || (!incomplete && update.deliveryState === "response_incomplete")
       || !Number.isSafeInteger(update.sequence) || update.sequence < 1) throw new Error("Invalid native delivery update");
     const previous = job.nativeDelivery;
     if (previous && update.sequence <= previous.sequence) {
@@ -311,7 +326,7 @@ class RequestScheduler {
     }
     // A failed validation needs a NEW bounded retry receipt. A successful write is not
     // erased by a later disconnected observer; a failed write can recover by journal replay.
-    if (previous && ["validation_failed", "response_written", "delivery_failed"].includes(previous.deliveryState)
+    if (previous && ["validation_failed", "response_written", "response_incomplete", "delivery_failed"].includes(previous.deliveryState)
       && previous.deliveryState !== update.deliveryState) return this.view(job);
     job.nativeDelivery = { deliveryState: update.deliveryState, sequence: update.sequence, updatedAt: this.now() };
     this.event("queue.native_delivery", job);

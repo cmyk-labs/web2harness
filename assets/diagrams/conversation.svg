@@ -31,18 +31,18 @@
 <g id="reuse" data-node="reuse"><rect x="80" y="355" width="210" height="100" fill="#F4F6F8" stroke="#18324F" stroke-width="1.4"/>
 <text x="185" y="385.5" font-size="18" fill="#18324F" font-weight="600" text-anchor="middle" data-fit="reuse title" data-fit-x="94" data-fit-y="365" data-fit-width="182" data-fit-height="80">Reuse retained</text>
 <text x="185" y="409.5" font-size="18" fill="#18324F" font-weight="600" text-anchor="middle" data-fit="reuse title" data-fit-x="94" data-fit-y="365" data-fit-width="182" data-fit-height="80">page</text>
-<text x="185" y="437.5" font-size="15" fill="#334155" font-weight="400" text-anchor="middle" data-fit="reuse body" data-fit-x="94" data-fit-y="365" data-fit-width="182" data-fit-height="80">Continue task context</text></g>
+<text x="185" y="437.5" font-size="15" fill="#334155" font-weight="400" text-anchor="middle" data-fit="reuse body" data-fit-x="94" data-fit-y="365" data-fit-width="182" data-fit-height="80">Append verified input</text></g>
 <g id="create" data-node="create"><rect x="405" y="355" width="210" height="100" fill="#F4F6F8" stroke="#18324F" stroke-width="1.4"/>
 <text x="510" y="387.5" font-size="18" fill="#18324F" font-weight="600" text-anchor="middle" data-fit="create title" data-fit-x="419" data-fit-y="365" data-fit-width="182" data-fit-height="80">Create a page</text>
 <text x="510" y="415.5" font-size="15" fill="#334155" font-weight="400" text-anchor="middle" data-fit="create body" data-fit-x="419" data-fit-y="365" data-fit-width="182" data-fit-height="80">First request / mismatch</text>
 <text x="510" y="435.5" font-size="15" fill="#334155" font-weight="400" text-anchor="middle" data-fit="create body" data-fit-x="419" data-fit-y="365" data-fit-width="182" data-fit-height="80">Page unavailable</text></g>
 <g id="execute" data-node="execute"><rect x="220" y="515" width="220" height="90" fill="#F4F6F8" stroke="#18324F" stroke-width="1.4"/>
 <text x="330" y="552.5" font-size="18" fill="#18324F" font-weight="600" text-anchor="middle" data-fit="execute title" data-fit-x="234" data-fit-y="525" data-fit-width="192" data-fit-height="70">Run the model turn</text>
-<text x="330" y="580.5" font-size="15" fill="#334155" font-weight="400" text-anchor="middle" data-fit="execute body" data-fit-x="234" data-fit-y="525" data-fit-width="192" data-fit-height="70">Keep task ownership</text></g>
+<text x="330" y="580.5" font-size="15" fill="#334155" font-weight="400" text-anchor="middle" data-fit="execute body" data-fit-x="234" data-fit-y="525" data-fit-width="192" data-fit-height="70">Keep record order</text></g>
 <g id="retain" data-node="retain"><rect x="220" y="715" width="220" height="105" fill="#F4F6F8" stroke="#18324F" stroke-width="1.4"/>
 <text x="330" y="748" font-size="18" fill="#18324F" font-weight="600" text-anchor="middle" data-fit="retain title" data-fit-x="234" data-fit-y="725" data-fit-width="192" data-fit-height="85">Retain the</text>
 <text x="330" y="772" font-size="18" fill="#18324F" font-weight="600" text-anchor="middle" data-fit="retain title" data-fit-x="234" data-fit-y="725" data-fit-width="192" data-fit-height="85">conversation</text>
-<text x="330" y="800" font-size="15" fill="#334155" font-weight="400" text-anchor="middle" data-fit="retain body" data-fit-x="234" data-fit-y="725" data-fit-width="192" data-fit-height="85">Await the next request</text></g>
+<text x="330" y="800" font-size="15" fill="#334155" font-weight="400" text-anchor="middle" data-fit="retain body" data-fit-x="234" data-fit-y="725" data-fit-width="192" data-fit-height="85">Count reply next turn</text></g>
 <g id="compact-request" data-node="compact-request"><rect x="710" y="165" width="230" height="100" fill="#F4F6F8" stroke="#18324F" stroke-width="1.4"/>
 <text x="825" y="195.5" font-size="18" fill="#18324F" font-weight="600" text-anchor="middle" data-fit="compact-request title" data-fit-x="724" data-fit-y="175" data-fit-width="202" data-fit-height="80">Compaction</text>
 <text x="825" y="219.5" font-size="18" fill="#18324F" font-weight="600" text-anchor="middle" data-fit="compact-request title" data-fit-x="724" data-fit-y="175" data-fit-width="202" data-fit-height="80">requested</text>
@@ -76,5 +76,5 @@
 <line x1="24" y1="928" x2="976" y2="928" stroke="#CBD5E1"/>
 <text x="26" y="954" font-size="14" fill="#64748B" font-weight="400" text-anchor="start" data-fit="note 1" data-fit-x="24" data-fit-y="940" data-fit-width="952" data-fit-height="78">Identity includes thread, model route ID and family, effort, provider settings and compaction epoch; all must remain compatible.</text>
 <text x="26" y="980" font-size="14" fill="#64748B" font-weight="400" text-anchor="start" data-fit="note 2" data-fit-x="24" data-fit-y="940" data-fit-width="952" data-fit-height="78">Applies to eligible retained Sol / Pro routes. Luna, browser-only and fresh-per-turn policies use other paths.</text>
-<text x="26" y="1006" font-size="14" fill="#64748B" font-weight="400" text-anchor="start" data-fit="note 3" data-fit-x="24" data-fit-y="940" data-fit-width="952" data-fit-height="78">Saving chat history is independent of reuse. The architecture manual describes each compaction path and fallback.</text>
+<text x="26" y="1006" font-size="14" fill="#64748B" font-weight="400" text-anchor="start" data-fit="note 3" data-fit-x="24" data-fit-y="940" data-fit-width="952" data-fit-height="78">Automatic Sol / Pro defaults to web-safe. Luna and manual routes use standard. Codex requests compaction.</text>
 </svg>

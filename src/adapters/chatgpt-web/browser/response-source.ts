@@ -1,26 +1,29 @@
 import { ServerSentEventDecoder } from "./sse-decoder";
 import { ChatGptResponseEvidence, type ChatGptResponseEvidenceLimits } from "./response-evidence";
 import { ChatGptDeltaCursor, patchResponseValue, isValuelessResponseRemoval, isResponseStreamHandoff } from "./response-protocol";
-import { responseContent } from "./response-content";
-import { responseCandidateDiagnostics } from "./response-candidate-diagnostics";
+import { responseContent, unwrapWritingBlock } from "./response-content";
+import { responseCandidateDiagnostics, responseUnsupportedEventDiagnostics, type ResponseEventDispatchStage } from "./response-candidate-diagnostics";
 import { responseNotification } from "./response-notifications";
 import { responseMetadataPatch } from "./response-metadata-patches";
 
 type Json = Record<string, any>;
 type Message = { id: string; role: string; channel: unknown; recipient: unknown; status: unknown;
   endTurn: unknown; contentType: unknown; parts?: string[]; discarded: boolean; parent?: string;
-  hidden: boolean; references: unknown[]; citations: unknown[]; fallback?: Json; complete?: boolean; finishType?: string };
+  hidden: boolean; references: unknown[]; citations: unknown[]; fallback?: Json; complete?: boolean; finishType?: string;
+  serverModel?: string; serverEffort?: string };
 export interface ChatGptResponseBinding { userMessageId: string; conversationId?: string }
 export type ChatGptResponseSourceResult =
   | { state: "collecting" }
   | { state: "awaiting_final"; conversationId: string; userMessageId: string }
+  | { state: "incomplete"; reason: "max_output_tokens"; text: string; messageId: string; conversationId: string; userMessageId: string }
   | { state: "rejected"; reason: string; kind?: "invalid" | "unsupported" | "unavailable" }
   | { state: "complete"; text: string; messageId: string; conversationId: string };
 
 // Unsupported presentation/observation can use the independent DOM validator. Positive evidence
 // of a different request, unfinished final or server failure must never be hidden by that fallback.
 export function responseSourceBlocksFallback(result: ChatGptResponseSourceResult): boolean {
-  return result.state === "rejected" && result.kind !== "unsupported" && result.kind !== "unavailable";
+  return result.state === "incomplete"
+    || result.state === "rejected" && result.kind !== "unsupported" && result.kind !== "unavailable";
 }
 
 const object = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
@@ -36,6 +39,15 @@ const ancillaryTypes = new Set(["resume_conversation_token", "message_marker", "
 const blockingUnknownKeys = new Set(["message", "input_message", "v", "p", "o", "c", "op",
   "error", "error_code", "status", "end_turn", "is_complete", "finish_details"]);
 const diagnosticEventType = (type: string) => /^[a-z][a-z0-9_-]{0,63}$/.test(type) ? type : "other";
+const diagnosticSlug = (value: unknown) => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,64}$/.test(value) ? value : undefined;
+/** What ChatGPT says about a failed stream: its slugs and status, never its message text. */
+function upstreamErrorFacts(data: string, value?: unknown) {
+  let frame = value;
+  if (frame === undefined) try { frame = JSON.parse(data); } catch { frame = undefined; }
+  const source = object(frame) ? frame : {}, error = object(source.error) ? source.error : {};
+  return { code: diagnosticSlug(source.error_code) ?? diagnosticSlug(error.code) ?? diagnosticSlug(source.code),
+    type: diagnosticSlug(source.type), errorType: diagnosticSlug(error.type), status: typeof source.status === "number" ? source.status : undefined };
+}
 const count = (counts: Record<string, number>, key: string) => { counts[key] = (counts[key] ?? 0) + 1; };
 
 /** Reconstruct only explicitly public response content. Facts never contain text or source IDs.
@@ -50,11 +62,22 @@ export class ChatGptResponseSource {
     // being mislabeled as a network interruption. Later identity/server errors still win.
     try {
       if (this.observedDone) { this.reject("response_after_termination", true); return; }
-      if (event === "error") { this.reject("response_upstream_error", true); return; }
+      if (event === "error") { this.upstreamError ??= upstreamErrorFacts(data); this.reject("response_upstream_error", true); return; }
       const value: unknown = data === "[DONE]" ? undefined : JSON.parse(data);
       try { this.observeBoundary(data, event, value); }
       catch (error) { this.reject(this.errorReason(error), true); return; }
-      if (!this.failure) this.event(data, event, value);
+      if (!this.failure) {
+        try { this.event(data, event, value); }
+        catch (error) {
+          if (this.errorReason(error) === "response_event_unsupported") {
+            this.firstUnsupportedEvent ??= responseUnsupportedEventDiagnostics(this.frames, event, this.dispatchStage, value);
+            // A proved final precedes this event, so the event cannot select another answer.
+            // It may still mutate that answer, which is why only the DOM validator can accept it.
+            if (this.hasStructuralFinal()) { this.deferredToDom ??= "response_event_unsupported"; return; }
+          }
+          throw error;
+        }
+      }
     } catch (error) { this.reject(this.errorReason(error)); }
   }); }
   private decoder = this.newDecoder();
@@ -73,12 +96,17 @@ export class ChatGptResponseSource {
   private readonly notifications: Record<string, number> = {};
   private readonly ignoredNotifications: Record<string, number> = {};
   private readonly unrecognizedEvents: Record<string, number> = {};
+  private dispatchStage: ResponseEventDispatchStage = "notification";
+  private firstUnsupportedEvent?: ReturnType<typeof responseUnsupportedEventDiagnostics>;
+  private upstreamError?: ReturnType<typeof upstreamErrorFacts>;
+  private unsupportedPatch?: { operation: string; detail: string };
   private observedDone = false;
   private observedStreamComplete = false;
   private observedPath = "";
   private observedOperation = "add";
   private failure?: string;
   private definitiveFailure = false;
+  private projectionIncomplete = false;
   private resumeNeedsProof = false;
   private frames = 0;
   private transportFrames = 0;
@@ -105,6 +133,7 @@ export class ChatGptResponseSource {
   }
   takeEvidence() { return this.evidence?.take(this.binding); }
   clearEvidence(): void { this.evidence?.clear(); }
+  markEvidenceObservationGap(): void { this.evidence?.observationGap(); }
   /** Each resumed HTTP stream starts its own framing and patch context; logical messages stay. */
   beginTransport(): void {
     if (this.done) throw Error("response_after_termination");
@@ -116,18 +145,34 @@ export class ChatGptResponseSource {
     this.evidence?.beginTransport();
   }
   hasMessage(id: string): boolean { return this.messages.has(id); }
+  private hasStructuralFinal(): boolean {
+    return [...this.messages.values()].some(m => publicText(m) && m.channel === "final" && m.endTurn === true
+      && m.status === "finished_successfully" && m.complete !== false
+      && (m.finishType === undefined || m.finishType === "stop"));
+  }
   reject(reason: string, definitive = false): void {
     this.completedContent = undefined;
+    if (!this.failure && this.current && publicText(this.current)) {
+      this.projectionIncomplete = this.current.complete === false;
+      if (!definitive && this.current.finishType !== undefined && this.current.finishType !== "stop") {
+        reason = outputLimitFinishes.has(this.current.finishType) ? "response_output_limit" : "response_message_incomplete";
+        definitive = true;
+      }
+    }
     if (!this.failure || (definitive && !this.definitiveFailure)) {
       this.failure = reason;
       this.definitiveFailure = definitive;
     }
   }
   facts() { const result = this.result(); return { frames: this.frames, messageCount: this.messages.size, inputBound: this.inputSeen,
+    pageToolMessages: [...this.messages.values()].filter(m => m.role === "assistant" && typeof m.recipient === "string" && m.recipient !== "all").length,
     done: this.done, streamComplete: this.streamComplete, observedDone: this.observedDone, observedStreamComplete: this.observedStreamComplete,
-    reason: result.state === "rejected" ? result.reason : this.failure, evidence: this.evidence?.summary(),
+    reason: result.state === "incomplete" ? "response_output_limit" : result.state === "rejected" ? result.reason : this.failure, evidence: this.evidence?.summary(),
     notifications: { ...this.notifications }, ignoredNotifications: { ...this.ignoredNotifications },
     unrecognizedEvents: { ...this.unrecognizedEvents },
+    ...(this.firstUnsupportedEvent ? { firstUnsupportedEvent: structuredClone(this.firstUnsupportedEvent) } : {}),
+    ...(this.upstreamError ? { upstreamError: { ...this.upstreamError } } : {}),
+    ...(this.unsupportedPatch ? { unsupportedPatch: { ...this.unsupportedPatch } } : {}),
     candidateAudit: responseCandidateDiagnostics([...this.messages.values()], this.binding.userMessageId),
     publicStates: [...this.messages.values()].filter(publicText).map(m => ({ channel: m.channel,
       finished: m.status === "finished_successfully", endTurn: m.endTurn === true,
@@ -143,7 +188,10 @@ export class ChatGptResponseSource {
   }
 
   private completedMessage(savedAncestors?: ReadonlySet<string>): Message | Exclude<ChatGptResponseSourceResult, { state: "complete" }> {
-    if (this.failure) return { state: "rejected", reason: this.failure };
+    if (this.failure && !this.definitiveFailure && this.observedDone && this.projectionIncomplete) return { state: "rejected", reason: "response_message_incomplete" };
+    if (this.failure) return { state: "rejected", reason: this.failure,
+      ...(!this.definitiveFailure && ["response_event_unsupported", "response_patch_unsupported", "response_encoding_unsupported"].includes(this.failure)
+        ? { kind: "unsupported" as const } : {}) };
     if (this.handedOff || this.deferredToDom) {
       // The site's other transport owns subsequent content, or this stream contained events the
       // projection cannot interpret. Never commit a candidate from it or mistake its DONE for
@@ -205,6 +253,8 @@ export class ChatGptResponseSource {
   }
 
   lifecycle(): { state: "unknown" | "generating" | "awaiting_final" | "complete" | "interrupted" | "failed"; messageId?: string; conversationId?: string } {
+    if (this.completedContent?.state === "incomplete") return { state: "interrupted",
+      messageId: this.completedContent.messageId, conversationId: this.completedContent.conversationId };
     if (this.completedContent?.state === "complete") return { state: "complete",
       messageId: this.completedContent.messageId, conversationId: this.completedContent.conversationId };
     if (this.completedContent && responseSourceBlocksFallback(this.completedContent)) return { state: "failed" };
@@ -225,12 +275,57 @@ export class ChatGptResponseSource {
   }
   private projectResult(savedAncestors?: ReadonlySet<string>): ChatGptResponseSourceResult {
     const message = this.completedMessage(savedAncestors);
-    if ("state" in message) return message;
+    if ("state" in message) {
+      return message.state === "rejected" && message.reason === "response_output_limit"
+        ? this.outputLimitResult(message, savedAncestors) : message;
+    }
     try {
       if (message.discarded && !message.fallback) throw Error("response_content_unsupported");
-      return this.completedContent = { state: "complete", text: responseContent(message), messageId: message.id, conversationId: this.conversation! };
+      return this.completedContent = { state: "complete", text: unwrapWritingBlock(responseContent(message)), messageId: message.id, conversationId: this.conversation! };
     } catch (error) {
-      return this.completedContent = { state: "rejected", reason: this.errorReason(error), kind: "unsupported" };
+      const reason = this.errorReason(error);
+      // An empty public final delivers exactly what an absent one does: nothing.
+      if (reason === "response_empty" && this.conversation) {
+        return { state: "awaiting_final", conversationId: this.conversation, userMessageId: this.binding.userMessageId };
+      }
+      return this.completedContent = { state: "rejected", reason, kind: "unsupported" };
+    }
+  }
+
+  /** A length verdict is not authority to expose arbitrary buffered text. Require the same
+   * bound branch and terminal transport as a complete answer, but keep its incomplete status.
+   */
+  private outputLimitResult(rejection: ChatGptResponseSourceResult, savedAncestors?: ReadonlySet<string>): ChatGptResponseSourceResult {
+    if (this.failure || this.handedOff || this.deferredToDom || !this.done || !this.streamComplete
+      || !this.inputSeen || !this.conversation) return rejection;
+    const limited = [...this.messages.values()].filter(m => publicText(m)
+      && m.finishType !== undefined && outputLimitFinishes.has(m.finishType));
+    if (limited.length !== 1) return rejection;
+    const message = limited[0]!;
+    if ([...this.messages.values()].some(m => publicText(m) && m.channel === "final" && m !== message)) {
+      return rejection;
+    }
+    if (savedAncestors) {
+      if (!savedAncestors.has(message.id) || !savedAncestors.has(this.binding.userMessageId)) {
+        return { state: "rejected", reason: "response_parent_unbound" };
+      }
+    } else {
+      const seen = new Set<string>();
+      let ancestor: Message | undefined = message;
+      while (ancestor && ancestor.id !== this.binding.userMessageId && !seen.has(ancestor.id)) {
+        if (ancestor.role === "user") return { state: "rejected", reason: "response_parent_unbound" };
+        seen.add(ancestor.id);
+        ancestor = ancestor.parent ? this.messages.get(ancestor.parent) : undefined;
+      }
+      if (ancestor?.id !== this.binding.userMessageId) return { state: "rejected", reason: "response_parent_unbound" };
+    }
+    try {
+      // Commentary is progress, not a final answer; hidden/thoughts bodies never enter this path.
+      const text = message.channel === "final" ? responseContent(message, true) : "";
+      return this.completedContent = { state: "incomplete", reason: "max_output_tokens", text,
+        messageId: message.id, conversationId: this.conversation, userMessageId: this.binding.userMessageId };
+    } catch (error) {
+      return { state: "rejected", reason: this.errorReason(error), kind: "unsupported" };
     }
   }
 
@@ -308,7 +403,15 @@ export class ChatGptResponseSource {
     if (data === "[DONE]") { this.observedDone = true; return; }
     if (!object(value)) return;
     this.bindConversation(value.conversation_id);
-    if (value.error || value.error_code || value.type === "error") throw new Error("response_upstream_error");
+    if (value.error || value.error_code || value.type === "error") {
+      // Adapted for Web2Harness from miuuyy/codex-chatgpt-web (MIT, see LICENSES).
+      // https://github.com/miuuyy/codex-chatgpt-web/commit/ffbf392ea4db1cf0e8858c2a048696bc182279ad
+      // Classify only a top-level service event after the conversation binding check.
+      if (value.error_code === "input_too_large" && value.error_reason === "last_user_message"
+        && typeof value.error === "string" && value.error.length > 0) throw new Error("response_input_too_large");
+      this.upstreamError ??= upstreamErrorFacts(data, value);
+      throw new Error("response_upstream_error");
+    }
     if (value.type === "input_message"
       && (value.input_message?.id !== this.binding.userMessageId || value.input_message?.author?.role !== "user")) {
       throw new Error("response_identity_mismatch");
@@ -317,6 +420,15 @@ export class ChatGptResponseSource {
       if (typeof value.p === "string") this.observedPath = value.p;
       if (typeof value.o === "string") this.observedOperation = value.o;
       this.observePatchBoundary(this.observedPath, this.observedOperation, value.v, 0);
+    }
+    // Even after projection becomes unsupported, terminal negative evidence cannot
+    // be hidden behind independent DOM fallback. In-progress states are not failures.
+    const message = object(value.message) ? value.message : undefined;
+    if (this.failure && message?.author?.role === "assistant") {
+      if (typeof message.metadata?.is_complete === "boolean") this.projectionIncomplete = !message.metadata.is_complete;
+      const finish = message.metadata?.finish_details?.type;
+      if (typeof finish === "string" && finish !== "stop") throw Error(outputLimitFinishes.has(finish) ? "response_output_limit" : "response_message_incomplete");
+      if (typeof message.status === "string" && !["in_progress", "finished_successfully"].includes(message.status)) throw Error("response_message_incomplete");
     }
     if (ancillaryTypes.has(value.type)) return;
     if (value.type === "message_stream_complete") this.observedStreamComplete = true;
@@ -331,10 +443,20 @@ export class ChatGptResponseSource {
         }
       }
     } else if (["add", "replace", "append"].includes(operation)) {
+      if (this.failure) {
+        if (path === "/message/metadata/is_complete" && typeof value === "boolean") this.projectionIncomplete = !value;
+        if (path === "/message/status" && typeof value === "string" && !["in_progress", "finished_successfully"].includes(value)) throw Error("response_message_incomplete");
+        const finish = path === "/message/metadata/finish_details/type" ? value
+          : path === "/message/metadata/finish_details" && object(value) ? value.type : undefined;
+        if (typeof finish === "string" && finish !== "stop") throw Error(outputLimitFinishes.has(finish) ? "response_output_limit" : "response_message_incomplete");
+      }
       if (path === "/conversation_id") this.bindConversation(value);
       if (path === "" && object(value)) {
         this.bindConversation(value.conversation_id);
-        if (value.error || value.error_code || value.type === "error") throw new Error("response_upstream_error");
+        if (value.error || value.error_code || value.type === "error") {
+          this.upstreamError ??= upstreamErrorFacts("", value);
+          throw new Error("response_upstream_error");
+        }
       }
     }
   }
@@ -348,6 +470,7 @@ export class ChatGptResponseSource {
     if (!object(value)) throw new Error("response_encoding_unsupported");
     // Presentation notifications and named metadata patches are dispatched before the delta
     // cursor, as in the official client (build 67419903); they never select a patch context.
+    this.dispatchStage = "notification";
     const notification = responseNotification(value, event);
     if (notification) {
       count(this.notifications, notification.type);
@@ -355,7 +478,9 @@ export class ChatGptResponseSource {
       return;
     }
     // Ping is not a second channel for terminal markers or mutations.
+    this.dispatchStage = "ping";
     if (event === "ping") throw new Error("response_event_unsupported");
+    this.dispatchStage = "metadata_patch";
     const metadataPatch = responseMetadataPatch(value, event);
     if (metadataPatch) {
       const message = this.messages.get(metadataPatch.message_id);
@@ -366,10 +491,12 @@ export class ChatGptResponseSource {
       message.references = metadataPatch.op === "replace" ? references : [...message.references, ...references];
       return;
     }
+    this.dispatchStage = "message_or_delta";
     this.cursor.select(value);
     this.bindConversation(value.conversation_id);
     if (value.error || value.error_code || value.type === "error") throw new Error("response_upstream_error");
     if (value.type === "stream_handoff") {
+      this.dispatchStage = "stream_handoff";
       if (event !== "message" || !isResponseStreamHandoff(value)) throw Error("response_event_unsupported");
       this.handedOff = true; return;
     }
@@ -392,6 +519,7 @@ export class ChatGptResponseSource {
       count(this.unrecognizedEvents, diagnosticEventType(value.type));
       this.deferredToDom ??= "response_event_unrecognized"; return;
     }
+    this.dispatchStage = "unrecognized";
     throw new Error("response_event_unsupported");
   }
   private readMessage(value: unknown, selectCurrent = true): void {
@@ -402,7 +530,6 @@ export class ChatGptResponseSource {
       if (!this.messages.has(value.id)) throw Error("response_resume_unbound");
       this.resumeNeedsProof = false;
     }
-    if (this.messages.size >= 256 && !this.messages.has(value.id)) throw new Error("response_message_size_limit");
     const metadata = object(value.metadata) ? value.metadata : {};
     const m: Message = { id: value.id, role: value.author.role, channel: value.channel, recipient: value.recipient,
       status: value.status, endTurn: value.end_turn, contentType: value.content.content_type, discarded: false,
@@ -436,6 +563,8 @@ export class ChatGptResponseSource {
     if (Object.hasOwn(value, "parent_id")) m.parent = typeof value.parent_id === "string" ? value.parent_id : undefined;
     if (Object.hasOwn(value, "is_visually_hidden_from_conversation")) m.hidden = value.is_visually_hidden_from_conversation === true;
     if (Object.hasOwn(value, "is_complete")) m.complete = value.is_complete === true;
+    if (typeof value.model_slug === "string") m.serverModel = value.model_slug;
+    if (typeof value.thinking_effort === "string") m.serverEffort = value.thinking_effort;
     if (Object.hasOwn(value, "finish_details")) {
       m.finishType = typeof value.finish_details?.type === "string" ? value.finish_details.type : "invalid";
     }
@@ -466,6 +595,10 @@ export class ChatGptResponseSource {
       }
       return;
     }
+    // These two lists are presentation metadata outside the answer projection. A batch can
+    // still contain reference, text and terminal changes after the list resize.
+    if (operation === "truncate" && this.current && typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+      && (path === "/message/metadata/tool_icons" || path === "/message/metadata/safe_urls")) return;
     if (!["add", "replace", "append", "remove"].includes(operation)) throw new Error("response_patch_unsupported");
     if (path === "" && ["add", "replace"].includes(operation) && object(value)) {
       this.bindConversation(value.conversation_id);
@@ -524,6 +657,7 @@ export class ChatGptResponseSource {
     // Hidden content may vary, but never contributes bytes to the public answer.
     if (path.startsWith("/message/content/") && !publicText(m)) return;
     if (["/message/update_time", "/message/create_time", "/message/weight"].includes(path)) return;
+    this.unsupportedPatch ??= { operation, detail: /^[/a-z0-9_]{1,96}$/.test(path) ? path : "other" };
     throw new Error("response_patch_unsupported");
   }
 }

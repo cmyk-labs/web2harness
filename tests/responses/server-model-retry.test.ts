@@ -26,6 +26,47 @@ test("catalog diagnostics distinguish upstream cancellation and wrapped network 
   }
 });
 
+const rawCatalog = () => JSON.stringify({ models: [{ slug: "fixture-native", display_name: "Fixture", visibility: "list",
+  supported_in_api: true, tool_mode: "code_mode_only", supported_reasoning_levels: [{ effort: "medium", description: "Medium" }] }] });
+
+test("an unreachable catalog service reuses this identity's last catalog so Web models stay known", async () => {
+  const shared = new ModelCatalogFetches();
+  const first = await modelsRequest(request(), defaultConfig("browser-only"), async () => new Response(rawCatalog()),
+    undefined, undefined, undefined, shared);
+  const fresh = await first.json() as { models: Array<{ slug: string }> };
+  expect(fresh.models.some(model => model.slug.startsWith("chatgpt-web/"))).toBeTrue();
+  for (const fail of [async () => { throw new TypeError("offline"); }, async () => new Response("bad gateway", { status: 502 })]) {
+    const failures: unknown[] = [];
+    const response = await modelsRequest(request(), defaultConfig("browser-only"), fail, undefined, value => failures.push(value), undefined, shared);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(fresh);
+    expect(failures).toHaveLength(1);
+  }
+});
+
+test("a remembered catalog never crosses identities or hides an authentication failure", async () => {
+  const shared = new ModelCatalogFetches();
+  await (await modelsRequest(request(), defaultConfig("browser-only"), async () => new Response(rawCatalog()),
+    undefined, undefined, undefined, shared)).arrayBuffer();
+  const other = new Request("http://127.0.0.1/v1/models?client_version=fixture", { headers: { authorization: "Bearer other-account" } });
+  const offline = await modelsRequest(other, defaultConfig("browser-only"), async () => { throw new TypeError("offline"); },
+    undefined, undefined, undefined, shared);
+  expect(offline.status).toBe(502);
+  const refused = await modelsRequest(request(), defaultConfig("browser-only"), async () => new Response("no", { status: 401 }),
+    undefined, undefined, undefined, shared);
+  expect(refused.status).toBe(401);
+});
+
+test("a remembered catalog expires, and recall uses the settings current at that moment", async () => {
+  const shared = new ModelCatalogFetches(), at = 1_000_000;
+  shared.remember(request(), rawCatalog(), at);
+  expect(shared.recall(request(), at + 60_000)).toEqual({ body: rawCatalog(), ageMs: 60_000 });
+  expect(shared.recall(request(), at + 24 * 60 * 60_000)).toBeUndefined();
+  shared.remember(request(), rawCatalog(), at);
+  shared.close();
+  expect(shared.recall(request(), at)).toBeUndefined();
+});
+
 test("simultaneous clients share raw bytes but receive independent current configuration augmentation", async () => {
   const shared = new ModelCatalogFetches(), done = deferred<void>(); let calls = 0;
   const upstream = async () => { calls++; await done.promise; return catalog(); };
@@ -54,6 +95,42 @@ test("different authorization, query, account or client headers never share a ca
     expect(calls).toBe(5); done.resolve();
     expect((await Promise.all(pending)).every(r => r.ok)).toBeTrue();
   } finally { done.resolve(); shared.close(); }
+});
+
+test("a late validated catalog survives a missing disconnect once, with fresh Web settings", async () => {
+  const shared = new ModelCatalogFetches();
+  const basic = defaultConfig("browser-only");
+  let calls = 0;
+  const upstream = async () => { calls++; return catalog(); };
+  try {
+    const now = Date.now();
+    shared.remember(request(), rawCatalog(), now, 7_412);
+    const pro = await modelsRequest(request(), { ...basic, proAvailable: true }, upstream, undefined, undefined, undefined, shared);
+    expect((await pro.json() as any).models.some((m: any) => m.slug === "chatgpt-web/gpt-6-pro")).toBeTrue();
+    expect(calls).toBe(0);
+    const denied = await modelsRequest(request(), basic, async () => new Response(null, { status: 401 }),
+      undefined, undefined, undefined, shared);
+    expect(denied.status).toBe(401);
+  } finally { shared.close(); }
+});
+
+test("late catalog handoff keeps request scope, expires, and never extends freshness", () => {
+  const shared = new ModelCatalogFetches();
+  const body = rawCatalog(), at = 100_000;
+  shared.remember(request(), body, at, 4_999);
+  expect(shared.claimLate(request(), at)).toBeUndefined();
+  shared.remember(request(), body, at, 5_000);
+  for (const key of ["authorization", "chatgpt-account-id", "openai-project", "user-agent"]) {
+    const other = request();
+    other.headers.set(key, "different");
+    expect(shared.claimLate(other, at)).toBeUndefined();
+  }
+  expect(shared.claimLate(request(), at + 10_000)).toBeUndefined();
+  shared.remember(request(), body, at, 5_001);
+  expect(shared.claimLate(request(), at + 55)).toBe(body);
+  expect(shared.claimLate(request(), at + 56)).toBeUndefined();
+  expect(shared.recall(request(), at + 100)?.ageMs).toBe(100);
+  shared.close();
 });
 
 test("a successful unclaimed response can be claimed once and expires without a retry", async () => {
@@ -116,6 +193,8 @@ test("already disconnected model clients do not contact upstream or record a ser
 });
 
 test("a short-lived catalog client can retry the same pending cold upstream connection", async () => {
+  const { runInIsolatedNetworkProcess } = await import("../fixtures/isolated-network-process");
+  if (await runInIsolatedNetworkProcess(import.meta.path, "a short-lived catalog client can retry the same pending cold upstream connection")) return;
   const started = deferred<void>(), finish = deferred<void>();
   const attempts: AbortSignal[] = [];
   const oldInt = new Set(process.listeners("SIGINT")), oldTerm = new Set(process.listeners("SIGTERM"));

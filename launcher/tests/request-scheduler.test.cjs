@@ -48,6 +48,7 @@ test("send isolation requires worker settlement and independent resource-owner p
   assert.equal(canIsolateNativeSend(proof, "native-tools", () => false), false);
   assert.equal(canIsolateNativeSend(proof, "native-tools", () => { throw Error("owner unavailable"); }), false);
   assert.equal(sharedQueueFailure("chatgpt_sign_in_required"), "browser_unavailable");
+  assert.equal(sharedQueueFailure("chatgpt_session_expired"), "browser_unavailable");
   assert.equal(sharedQueueFailure("rate_limit_exceeded"), "account_rate_limited");
   assert.equal(sharedQueueFailure("chatgpt_browser_unresponsive"), undefined);
 });
@@ -58,10 +59,10 @@ test("local uncertainty cannot create capacity at concurrency one or bypass shar
   f.scheduler.endSend("uncertain", lease, permit, "unknown", "task");
   assert.equal(f.scheduler.snapshot().active, 1); assert.equal(f.scheduler.get("waiting").state, "queued");
   f.scheduler.pause("account_rate_limited", "uncertain");
-  assert.equal(f.scheduler.get("waiting").state, "failed");
+  assert.equal(f.scheduler.get("waiting").state, "queued");
   f.scheduler.settle("uncertain", lease, "failed");
   assert.equal(f.scheduler.snapshot().pausedReason, "account_rate_limited");
-  assert.equal(f.scheduler.get("waiting").state, "failed");
+  assert.equal(f.scheduler.get("waiting").state, "queued");
 });
 
 test("an unproven or MCP unknown send retains global protection", () => {
@@ -226,11 +227,12 @@ test("unknown send pauses dispatch and cannot be cleared by an ordinary user res
   f.scheduler.resume();
   assert.equal(f.scheduler.snapshot().pausedReason, "send_outcome_unknown");
   assert.throws(() => f.scheduler.resume(), { code: "queue_pause_changed" });
-  f.finish("a", "failed"); assert.equal(f.scheduler.get("b").state, "failed");
+  f.finish("a", "failed"); assert.equal(f.scheduler.get("b").state, "queued");
   assert.equal(f.scheduler.get("b").reason, "queue_blocked_send_outcome_unknown");
   assert.deepEqual(f.scheduler.get("b").blockedBy, { reason: "send_outcome_unknown", requestId: "a" });
-  f.scheduler.resume("send_outcome_unknown"); assert.equal(f.scheduler.get("b").state, "failed");
-  assert.equal(f.add("new").state, "preparing");
+  f.scheduler.resume("send_outcome_unknown"); assert.equal(f.scheduler.get("b").state, "preparing");
+  assert.equal(f.scheduler.get("b").blockedBy, undefined);
+  assert.equal(f.add("new").state, "queued");
 });
 
 test("late send confirmation keeps shared capacity occupied until physical cleanup", () => {
@@ -275,22 +277,22 @@ test("recovering one pause cause cannot clear another unresolved failure", () =>
   f.scheduler.pause("account_rate_limited");
   f.add("waiting");
   f.scheduler.resume("account_rate_limited");
-  assert.equal(f.scheduler.get("waiting").state, "failed");
+  assert.equal(f.scheduler.get("waiting").state, "queued");
   assert.equal(f.scheduler.get("waiting").reason, "queue_blocked_send_outcome_unknown");
   assert.equal(f.scheduler.snapshot().pausedReason, "send_outcome_unknown");
 });
 
-test("fault pauses fail queued requests immediately even with free capacity, retaining the cause", () => {
+test("fault pauses retain unsent waiters and their original deadline even with free capacity", () => {
   for (const reason of ["send_outcome_unknown", "browser_unavailable", "account_rate_limited"]) {
     const f = fixture({ maxConcurrent: 1 });
     f.add("owner"); f.add("waiting"); f.scheduler.pause(reason, "owner");
     const blocked = f.scheduler.get("waiting");
-    assert.equal(blocked.state, "failed"); assert.equal(blocked.reason, `queue_blocked_${reason}`);
+    assert.equal(blocked.state, "queued"); assert.equal(blocked.reason, `queue_blocked_${reason}`);
     assert.equal(blocked.waitMs, 0); assert.deepEqual(blocked.blockedBy, { reason, requestId: "owner" });
     f.finish("owner"); assert.equal(f.scheduler.snapshot().active, 0);
     assert.equal(f.add("later").reason, `queue_blocked_${reason}`);
-    f.advance(15 * 60000); assert.equal(f.scheduler.get("waiting").reason, `queue_blocked_${reason}`);
-    f.scheduler.resume(reason); assert.equal(f.scheduler.get("waiting").state, "failed");
+    f.advance(DEFAULT_REQUEST_SCHEDULING.queueTimeoutMinutes * 60000); assert.equal(f.scheduler.get("waiting").reason, "queue_wait_timeout");
+    f.scheduler.resume(reason); assert.equal(f.scheduler.get("waiting").state, "timed-out");
     assert.equal(f.add("recovered").state, "preparing");
   }
 });
@@ -366,4 +368,132 @@ test("an accepted context stage keeps the task preparing for its own send under 
   assert.throws(() => f.scheduler.endSend("staged", lease, late, "staged"), /Only a preparing task/);
   // A rejected stage outcome leaves the permit with its owner to settle normally.
   f.scheduler.endSend("staged", lease, late, "confirmed");
+});
+
+test("a settled Native Tools output-limit failure records an incomplete reply without holding capacity or becoming success", () => {
+  const f = fixture({ maxConcurrent: 1 });
+  f.add("incomplete", "session"); f.add("next", "session");
+  const lease = f.scheduler.lease("incomplete");
+  const send = f.scheduler.beginSend("incomplete", lease);
+  assert.equal(send.allowed, true);
+  f.scheduler.endSend("incomplete", lease, send.permit, "confirmed");
+  f.scheduler.setPhase("incomplete", lease, "running");
+  assert.throws(() => f.scheduler.setNativeDelivery("incomplete", lease,
+    { deliveryState: "response_incomplete", sequence: 1 }), { code: "queue_delivery_owner_invalid" });
+  assert.equal(f.scheduler.get("next").state, "queued");
+  f.advance(1000);
+  const settled = f.scheduler.settle("incomplete", lease, "failed", "chatgpt_output_limit");
+  assert.equal(settled.nativeDelivery, undefined);
+  assert.equal(f.scheduler.get("next").state, "preparing");
+  const capacity = f.scheduler.snapshot();
+  f.advance(100);
+  const receipt = f.scheduler.setNativeDelivery("incomplete", lease, { deliveryState: "response_incomplete", sequence: 1 });
+  assert.deepEqual(receipt, { ...settled, nativeDelivery: {
+    deliveryState: "response_incomplete", sequence: 1, updatedAt: settled.endedAt + 100,
+  } });
+  assert.equal(receipt.state, "failed"); assert.equal(receipt.reason, "chatgpt_output_limit");
+  assert.deepEqual(f.scheduler.snapshot(), capacity);
+  assert.deepEqual(f.scheduler.query({ state: "failed" }).items, [receipt]);
+  assert.equal(f.scheduler.query({ state: "succeeded" }).total, 0);
+  const deliveries = f.events.filter(event => event.name === "queue.native_delivery");
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0].fields.state, "failed");
+  assert.equal(deliveries[0].fields.reason, "chatgpt_output_limit");
+  assert.equal(deliveries[0].fields.nativeDelivery.deliveryState, "response_incomplete");
+  assert.equal(f.events.some(event => event.name === "queue.succeeded" && event.fields.id === "incomplete"), false);
+  assert.deepEqual(f.scheduler.settle("incomplete", lease, "succeeded"), receipt);
+  assert.throws(() => f.scheduler.setPhase("incomplete", lease, "running"), { code: "queue_lease_invalid" });
+});
+
+test("output-limit failures cannot claim response_written or validation_failed", () => {
+  const f = fixture(); f.add("incomplete");
+  const lease = f.scheduler.lease("incomplete");
+  const settled = f.scheduler.settle("incomplete", lease, "failed", "chatgpt_output_limit");
+  const before = f.events.length;
+  for (const deliveryState of ["response_written", "validation_failed"]) {
+    assert.throws(() => f.scheduler.setNativeDelivery("incomplete", lease,
+      { deliveryState, sequence: 1 }), /Invalid native delivery update/);
+    assert.deepEqual(f.scheduler.get("incomplete"), settled);
+  }
+  assert.equal(f.events.length, before);
+  assert.equal(f.scheduler.setNativeDelivery("incomplete", lease,
+    { deliveryState: "response_incomplete", sequence: 1 }).nativeDelivery.deliveryState, "response_incomplete");
+});
+
+test("successful browser receipts reject response_incomplete before and after a valid native write", () => {
+  const f = fixture(); f.add("success");
+  const lease = f.scheduler.lease("success"), settled = f.scheduler.settle("success", lease, "succeeded");
+  const before = f.events.length;
+  assert.throws(() => f.scheduler.setNativeDelivery("success", lease,
+    { deliveryState: "response_incomplete", sequence: 1 }), /Invalid native delivery update/);
+  assert.deepEqual(f.scheduler.get("success"), settled); assert.equal(f.events.length, before);
+  const written = f.scheduler.setNativeDelivery("success", lease, { deliveryState: "response_written", sequence: 1 });
+  assert.throws(() => f.scheduler.setNativeDelivery("success", lease,
+    { deliveryState: "response_incomplete", sequence: 2 }), /Invalid native delivery update/);
+  assert.deepEqual(f.scheduler.get("success"), written); assert.equal(f.events.length, before + 1);
+});
+
+test("incomplete delivery requires the exact settled owner, not a sibling in the same session", () => {
+  const f = fixture(); f.add("first", "shared-session"); f.add("sibling", "shared-session");
+  const first = f.scheduler.lease("first"), sibling = f.scheduler.lease("sibling");
+  f.scheduler.settle("first", first, "failed", "chatgpt_output_limit");
+  f.scheduler.settle("sibling", sibling, "failed", "chatgpt_output_limit");
+  const settled = f.scheduler.get("first"), before = f.events.length;
+  for (const lease of [undefined, "", "foreign", sibling]) {
+    assert.throws(() => f.scheduler.setNativeDelivery("first", lease,
+      { deliveryState: "response_incomplete", sequence: 1 }), { code: "queue_delivery_owner_invalid" });
+    assert.deepEqual(f.scheduler.get("first"), settled);
+  }
+  assert.throws(() => f.scheduler.setNativeDelivery("missing", first,
+    { deliveryState: "response_incomplete", sequence: 1 }), { code: "queue_delivery_owner_invalid" });
+  assert.equal(f.events.length, before); assert.equal(f.scheduler.get("sibling").nativeDelivery, undefined);
+  assert.equal(f.scheduler.setNativeDelivery("first", first,
+    { deliveryState: "response_incomplete", sequence: 1 }).nativeDelivery.deliveryState, "response_incomplete");
+});
+
+test("only failed chatgpt_output_limit Native Tools receipts accept incomplete delivery", () => {
+  for (const options of [
+    { outcome: "failed", reason: undefined, mode: "native-tools" },
+    { outcome: "failed", reason: "response_output_limit", mode: "native-tools" },
+    { outcome: "failed", reason: "chatgpt_public_answer_missing", mode: "native-tools" },
+    { outcome: "cancelled", reason: "chatgpt_output_limit", mode: "native-tools" },
+    { outcome: "failed", reason: "chatgpt_output_limit", mode: "mcp-bridge" },
+    { outcome: "failed", reason: "chatgpt_output_limit", mode: "browser-only" },
+  ]) {
+    const f = fixture(); f.add("other", "session", { mode: options.mode });
+    const lease = f.scheduler.lease("other");
+    const settled = f.scheduler.settle("other", lease, options.outcome, options.reason), before = f.events.length;
+    assert.throws(() => f.scheduler.setNativeDelivery("other", lease,
+      { deliveryState: "response_incomplete", sequence: 1 }), { code: "queue_delivery_owner_invalid" }, JSON.stringify(options));
+    assert.deepEqual(f.scheduler.get("other"), settled); assert.equal(f.events.length, before);
+  }
+});
+
+test("incomplete delivery recovers write_failed but rejects stale sequences and terminal rewrites", () => {
+  const f = fixture(); f.add("incomplete");
+  const lease = f.scheduler.lease("incomplete");
+  const settled = f.scheduler.settle("incomplete", lease, "failed", "chatgpt_output_limit");
+  const update = (deliveryState, sequence) => f.scheduler.setNativeDelivery("incomplete", lease, { deliveryState, sequence });
+  for (const sequence of [0, -1, 1.5, NaN, Infinity, "1", Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => update("response_incomplete", sequence), /Invalid native delivery update/);
+    assert.deepEqual(f.scheduler.get("incomplete"), settled);
+  }
+  assert.equal(update("write_failed", 1).nativeDelivery.deliveryState, "write_failed");
+  f.advance(100);
+  const receipt = update("response_incomplete", 2), before = f.events.length;
+  assert.equal(receipt.state, "failed"); assert.equal(receipt.nativeDelivery.deliveryState, "response_incomplete");
+  assert.equal(receipt.endedAt, settled.endedAt);
+  for (const sequence of [1, 2]) assert.throws(() => update("response_incomplete", sequence), { code: "queue_delivery_stale" });
+  for (const deliveryState of ["write_failed", "delivery_failed"]) assert.deepEqual(update(deliveryState, 3), receipt);
+  assert.throws(() => update("response_written", 3), /Invalid native delivery update/);
+  assert.deepEqual(f.scheduler.get("incomplete"), receipt); assert.equal(f.events.length, before);
+  assert.equal(f.scheduler.snapshot().active, 0);
+
+  f.add("delivery-failed"); const otherLease = f.scheduler.lease("delivery-failed");
+  f.scheduler.settle("delivery-failed", otherLease, "failed", "chatgpt_output_limit");
+  const failed = f.scheduler.setNativeDelivery("delivery-failed", otherLease, { deliveryState: "delivery_failed", sequence: 1 });
+  const terminalEvents = f.events.length;
+  assert.deepEqual(f.scheduler.setNativeDelivery("delivery-failed", otherLease,
+    { deliveryState: "response_incomplete", sequence: 2 }), failed);
+  assert.deepEqual(f.scheduler.get("delivery-failed"), failed); assert.equal(f.events.length, terminalEvents);
 });

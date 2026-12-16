@@ -1,3 +1,4 @@
+import { replyRecovery } from "./browser/reply-recovery";
 import { diagnosticContext, diagnosticError, diagnosticEvent, diagnosticReference } from "../../diagnostics";
 import { abortWithDiagnostic } from "../../interruption-diagnostics";
 import { ChatGptPublicTextEvidence } from "./public-text-evidence";
@@ -6,13 +7,13 @@ import { CompletionFenceWait } from "./tools/completion-fence";
 import { withQueuedRequest, queueRequest, NativeQueueDelivery, type QueueTicket } from "../../browser/request-queue-client";
 import type { NativeDeliveryState } from "../../../launcher/shared/request-scheduler.cjs";
 import { setTimeout as waitDelay } from "node:timers/promises";
-import { validateToolCallBatch } from "./tools/tool-call-policy";
+import { nativeCallsAvailable, validateToolCallBatch } from "./tools/tool-call-policy";
 import { requireLicense } from "../../licensing/service";
 import { LicenseError } from "../../licensing/schema";
 import { createHash, randomBytes } from "node:crypto";
 import { mcpScope } from "../../../launcher/shared/mcp-scope.cjs";
 import { resolve, dirname, join } from "node:path";
-import { CHATGPT_WEB_PLATFORM_RESERVE_TOKENS, isChatGptWebZeroRiskBackendModel, resolveChatGptWebContextLimits } from "../../models/chatgpt-web-models";
+import { CHATGPT_WEB_PLATFORM_RESERVE_TOKENS, isChatGptWebZeroRiskBackendModel } from "../../models/chatgpt-web-models";
 import { defaultBrokerEndpoint, expandUserPath, resolveBrokerEndpoint } from "../../config";
 import {
   cancelLauncherManualTurn,
@@ -30,12 +31,17 @@ import {
   type LauncherManualTurnOwner,
   type LauncherManualTurnStart,
 } from "../../browser/launcher-client";
-import { toolIdentityKey, type AdapterEvent, type CodexContentPart, type CodexParsedRequest, type CodexProviderConfig, type CodexToolResultMessage, type CodexUsage } from "../../types";
+import { type AdapterEvent, type CodexContentPart, type CodexParsedRequest, type CodexProviderConfig, type CodexToolResultMessage, type CodexUsage } from "../../types";
 import type { ProviderAdapter } from "../base";
 import { parseDataUrl } from "../image";
-import { ChatGptWebAdapterError } from "./adapter-error";
+import { ChatGptIncompleteResponse, ChatGptWebAdapterError } from "./adapter-error";
+import { splitNativeToolCallBlocks } from "./tools/native-tool-call-block";
 import { ChatGptBrowserWorker } from "./browser/browser-worker";
-import { extractChatGptTurnEnvironment, extractChatGptTurnIdentity, priorChatGptAbortedTurnIds } from "./prompt/environment";
+import { extractChatGptThreadSpawnLineage, extractChatGptTurnEnvironment, extractChatGptTurnIdentity, priorChatGptAbortedTurnIds } from "./prompt/environment";
+import { getCodexHome } from "../../codex/integration-shared";
+import { NativeTurnLifecycleReader } from "../../codex/turn-lifecycle";
+import { resolveCodexSubagentLifecyclePath } from "./prompt/codex-rollout-environment";
+import { NativeSubagentLifecycle } from "./tools/native-turn-lifecycle";
 import { CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities, type ChatGptWebModelMode } from "./model";
 import { handoffProtocol } from "../../../launcher/shared/handoff-protocol.cjs";
 import { isContextBudget } from "../../../launcher/shared/context-budget-values";
@@ -52,13 +58,15 @@ import { chatGptWebTurnRetryPolicy } from "./retry-policy";
 import { withLauncherRuntimeParameters } from "../../browser/runtime-parameters";
 import { TurnBroker, type BrokerToolRequest, type BrokerToolResult, type TurnBrokerOwner } from "./tools/turn-broker";
 import { ChatGptTextFeed, ChatGptTraceFeed, chatGptCompactionSourceExecutionKey, chatGptInstructionLineage, chatGptThreadOwnershipKey, chatGptTurnExecutionKey, chatGptTurnRetryKey, chatGptTurnRoundKey, chatGptTurnSessions, type ChatGptBrowserOutcome, type ChatGptTraceEvent, type ChatGptTurnRuntime, type ChatGptTurnSession } from "./tools/turn-execution";
-import { estimateChatGptWebUsage } from "./usage";
+import { estimateChatGptWebUsage, type ChatGptWebRoundEvidence } from "./usage";
 import { ChatGptThreadEnvironmentStore } from "./prompt/thread-environment";
 import { savedChatTask } from "./conversation/saved-chat-task";
 import { contextResyncError, contextResyncOverflowError, contextResyncProgress, contextResyncReplayCandidate, parseContextResyncReply } from "./conversation/context-resync";
 import { ChatGptExternalTurnProgress } from "./tools/turn-progress";
 import {
   canonicalizeCompactionHandoff,
+  cancelStructuredCompactionNativeTurn,
+  hasStructuredCompactionNativeTurn,
   existingStructuredCompactionRun,
   CompactionStageTimers,
   withCompactionOwnerRelease,
@@ -77,6 +85,54 @@ import {
 // Sessions survive HTTP reconnects and adapter instances; the queue capability follows that
 // same runtime, without persisting secrets or looking up an unrelated browser owner.
 const nativeQueueDeliveries = new WeakMap<ChatGptTurnRuntime, NativeQueueDelivery>();
+const nativeSubagentLifecycle = new NativeSubagentLifecycle((stage, threadId, turnId) => {
+  // The shared timer must not attribute another child's cleanup to its creating HTTP request.
+  diagnosticContext.run({}, () => diagnosticEvent("warning", "codex.subagent_lifecycle_unavailable", {
+    stage, groupId: diagnosticReference(threadId), roundRef: diagnosticReference(turnId),
+  }));
+});
+
+export function closeNativeSubagentLifecycle(): void {
+  nativeSubagentLifecycle.close();
+}
+
+function observeNativeSubagent(parsed: CodexParsedRequest): void {
+  const lineage = extractChatGptThreadSpawnLineage(parsed), turnId = extractChatGptTurnIdentity(parsed).turnId;
+  if (!lineage || !turnId) return;
+  const codexHome = getCodexHome();
+  if (nativeSubagentLifecycle.has(codexHome, lineage.threadId, turnId)) return;
+  let reader: NativeTurnLifecycleReader | undefined;
+  try {
+    const rolloutPath = resolveCodexSubagentLifecyclePath({ codexHome, lineage });
+    if (rolloutPath) reader = new NativeTurnLifecycleReader({ codexHome, rolloutPath,
+      threadId: lineage.threadId, turnId, parentThreadId: lineage.parentThreadId });
+  } catch {
+    // Observation failures cannot establish cancellation or authorize a wider filesystem search.
+  }
+  if (!reader) {
+    diagnosticEvent("warning", "codex.subagent_lifecycle_unavailable", {
+      stage: "binding", groupId: diagnosticReference(lineage.threadId), roundRef: diagnosticReference(turnId),
+    });
+    return;
+  }
+  nativeSubagentLifecycle.watch({ namespace: codexHome, threadId: lineage.threadId, turnId,
+    parentThreadId: lineage.parentThreadId, reader,
+    hasScope: () => chatGptTurnSessions.hasNativeTurn(lineage.threadId, turnId)
+      || hasStructuredCompactionNativeTurn(lineage.threadId, turnId),
+    prepare: terminal => {
+      const context = { groupId: diagnosticReference(terminal.threadId), roundRef: diagnosticReference(terminal.turnId), outcome: terminal.kind };
+      return diagnosticContext.run(context, () => {
+        diagnosticEvent("info", "codex.subagent_terminal_observed");
+        const cleanup = chatGptTurnSessions.prepareNativeTerminalRetirement(terminal.threadId, terminal.turnId, terminal.kind);
+        const compaction = cancelStructuredCompactionNativeTurn(terminal.threadId, terminal.turnId,
+          new DOMException(`Native Codex subagent turn ${terminal.kind}`, "AbortError"));
+        return () => diagnosticContext.run(context, () => Promise.all([cleanup(), compaction.settlement]).then(() => {
+          diagnosticEvent("info", "codex.subagent_browser_cleanup_settled");
+        }));
+      });
+    },
+  });
+}
 
 function brokerSocketPath(provider: CodexProviderConfig): string {
   const configured = provider.chatgptWeb?.brokerSocketPath?.trim();
@@ -90,6 +146,11 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
     resolvePromise = resolveDeferred;
     rejectPromise = rejectDeferred;
   });
+  // This capability can reject before prepare runs, after the Responses observer has
+  // disconnected. Its runtime owns the rejection even when no caller awaits the token.
+  // Observe immediately without replacing the original promise: later awaiters must
+  // still receive the same cancellation/preparation error, never a successful token.
+  void promise.catch(() => {});
   return { promise, resolve: resolvePromise, reject: rejectPromise };
 }
 
@@ -393,6 +454,30 @@ function nativeBrokerRequest(call: NativeToolCall): BrokerToolRequest {
     };
 }
 
+function nativeContractId(parsed: CodexParsedRequest): string {
+  return createHash("sha256").update(JSON.stringify({
+    tools: parsed.context.tools ?? [], toolChoice: parsed.options.toolChoice,
+    parallelToolCalls: parsed.options.parallelToolCalls, outputFormat: parsed.options.outputFormat,
+  })).digest("hex");
+}
+
+function classifyNativeReply(parsed: CodexParsedRequest, answer: string) {
+  const reply = parseNativeToolCallReply(answer, parsed.context.tools ?? []);
+  const requests = reply.calls.map(nativeBrokerRequest);
+  if (!reply.issues.length) {
+    try { validateToolCallBatch(parsed, requests); }
+    catch (error) {
+      reply.issues.push({ callIndex: null, category: "batch_constraints", problem: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { reply, requests };
+}
+
+// One admission owns one decision. A new round may legitimately choose identical calls.
+const pendingNativeReplies = new WeakMap<NativeQueueDelivery, {
+  answer: string; contractId: string; decision: ReturnType<typeof classifyNativeReply>;
+}>();
+
 export function createChatGptWebAdapter(
   provider: CodexProviderConfig,
   dependencies: {
@@ -469,22 +554,14 @@ export function createChatGptWebAdapter(
       : undefined,
   );
 
-  /**
-   * The retained browser conversation for a tool-capable round. Under the web-safe budget a
-   * conversation is replaced before appended rounds outgrow its compaction threshold.
-   */
+  /** The retained browser conversation for a tool-capable round. */
   const retainedConversationKey = (
     parsed: CodexParsedRequest,
-    mode: Pick<ChatGptWebModelMode, "localTools" | "nativeTools"> & Partial<Pick<ChatGptWebModelMode, "effort">>,
-    turnCapabilities: ChatGptWebCapabilities,
+    mode: Pick<ChatGptWebModelMode, "localTools" | "nativeTools">,
   ): string | undefined => {
     if (parsed._compactionRequest || freshConversationPerTurn || parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID
       || !(mode.localTools || mode.nativeTools) || !retainedLauncherDescriptor) return undefined;
-    const maxConversationTokens = parsed.modelId === CHATGPT_WEB_MODEL_ID && mode.effort
-      && turnCapabilities.contextBudget === "web" && turnCapabilities.experimentalContextTripleBudget !== true
-      ? resolveChatGptWebContextLimits(parsed.modelId, mode.effort, turnCapabilities).autoCompactTokenLimit
-      : undefined;
-    return chatGptConversationKey(parsed, executionNamespace, { maxConversationTokens });
+    return chatGptConversationKey(parsed, executionNamespace);
   };
   const startRuntime = (
     parsed: CodexParsedRequest,
@@ -506,9 +583,9 @@ export function createChatGptWebAdapter(
       : resolveChatGptWebModelMode(parsed.modelId, parsed.options.reasoning, turnCapabilities);
     const savedChat = !manualRequest && provider.chatgptWeb?.useSavedChats === true
       && retainedLauncherDescriptor ? savedChatTask(parsed) : undefined;
-    let conversationKey = retainedConversationKey(parsed, mode, turnCapabilities);
+    let conversationKey = retainedConversationKey(parsed, mode);
     const resumeInput = conversationKey
-      ? retainedConversationResumeRequest(parsed, conversationKey)
+      ? retainedConversationResumeRequest(parsed, conversationKey, { omitUnchanged: !manualRequest })
       : undefined;
     const retainConversation = conversationKey !== undefined;
     const queueAttempt = chatGptWebTurnRetryPolicy.attempt(`${executionNamespace}:${chatGptTurnRetryKey(parsed)}`);
@@ -537,21 +614,25 @@ export function createChatGptWebAdapter(
     };
     const releaseRetainedConversation = conversationKey && retainedLauncherDescriptor
       ? async () => {
-        if (!conversationKey) return;
-        forgetRetainedConversationSource(conversationKey);
-        await releaseLauncherRetainedConversation(retainedLauncherDescriptor, conversationKey);
+        const key = conversationKey;
+        if (!key) return;
+        // A rejected reply must lose reuse eligibility even if physical release fails.
+        // Retirement tracks cleanup separately; keeping a source usable is not a retry receipt.
+        forgetRetainedConversationSource(key);
+        await releaseLauncherRetainedConversation(retainedLauncherDescriptor, key);
       }
       : undefined;
     const releaseRetainedTurn = conversationKey && retainedLauncherDescriptor
       ? async () => {
-        if (!conversationKey) return;
+        const key = conversationKey;
+        if (!key) return;
         const released = await releaseLauncherRetainedConversation(
-          retainedLauncherDescriptor, conversationKey, undefined, traceId,
+          retainedLauncherDescriptor, key, undefined, traceId,
         );
-        if (released > 0) forgetRetainedConversationSource(conversationKey);
+        if (released > 0) forgetRetainedConversationSource(key);
       }
       : undefined;
-    const compileOptionsFor = () => {
+    const compileOptionsFor = (input: CodexParsedRequest) => {
       if (manualRequest) return {};
       return {
         ...(mode.localTools ? { toolBatchHandoff: true, handoffProtocol: mcpHandoffProtocol } : {}),
@@ -560,6 +641,7 @@ export function createChatGptWebAdapter(
           ? { nativeToolCallCorrection: hooks.nativeToolCallCorrection }
           : {}),
         experimentalContextFiles,
+        ...(mode.nativeTools && retainConversation && input === parsed ? { conversationOpening: true } : {}),
         // Staging is always available; the preference controls only the file fallback. MCP Bridge
         // attaches its connector to every message, so it keeps the context file.
         ...(!mode.localTools ? { stagedContext: true } : {}),
@@ -567,23 +649,14 @@ export function createChatGptWebAdapter(
     };
     // Estimated size of the last prepared prompt, which is the one the browser sent.
     let sentPromptTokens: number | undefined;
+    let conversationInputTokens: number | undefined;
     const recordSentPrompt = (compiled: CompiledChatGptWebPrompt): void => {
       if (conversationKey) sentPromptTokens = estimateCompiledChatGptWebInputTokens(compiled, parsed.modelId) - CHATGPT_WEB_PLATFORM_RESERVE_TOKENS;
     };
     const finalizeBrowserReply = (browser: Promise<string>, reused?: () => boolean | undefined): Promise<string> => browser.then(async answer => {
-      if (mode.nativeTools && releaseRetainedConversation && !parsed._compactionRequest) {
-        const reply = parseNativeToolCallReply(answer, parsed.context.tools ?? []);
-        try { validateToolCallBatch(parsed, reply.calls.map(nativeBrokerRequest)); }
-        catch (error) { reply.issues.push({ callIndex: null, problem: String(error) }); }
-        if (reply.issues.length > 0) {
-          // A rejected reply is absent from Codex's canonical history. Its retry must rebuild
-          // from that history, not append to a retained page containing the invalid decision.
-          await releaseRetainedConversation();
-          return answer;
-        }
-      }
       if (conversationKey) {
-        rememberRetainedConversationSource(parsed, executionNamespace, conversationKey, { answer, reused: reused?.(), sentTokens: sentPromptTokens });
+        conversationInputTokens = rememberRetainedConversationSource(parsed, executionNamespace, conversationKey,
+          { answer, reused: reused?.(), sentTokens: sentPromptTokens });
       }
       return answer;
     });
@@ -623,9 +696,11 @@ export function createChatGptWebAdapter(
     // A canonical compaction request is side-effect free and remains safe to rebuild after an
     // ambiguous browser send. Normal task prompts must never be replayed after Send activation.
     const submissionLifecycle = {
-      ...(!parsed._compactionRequest ? {
-        onSendActivated: () => { submission.phase = "send_activated" as const; },
-      } : {}),
+      // A repeated compaction leaves settlement as soon as its first message goes out.
+      onSendActivated: () => {
+        if (parsed._compactionRequest) compactionStages?.startGeneration();
+        else submission.phase = "send_activated" as const;
+      },
       onSubmitted: () => {
         if (!parsed._compactionRequest) submission.phase = "accepted";
         compactionStages?.startGeneration();
@@ -823,6 +898,7 @@ export function createChatGptWebAdapter(
     if (!mode.localTools) {
       const nativeDelivery = new NativeQueueDelivery();
       const resyncEnabled = mode.nativeTools && !parsed._compactionRequest;
+      const canCall = mode.nativeTools && nativeCallsAvailable(parsed);
       const language = provider.chatgptWeb?.uiLanguage ?? "en";
       let resyncAttempted = false;
       let resyncId = randomBytes(24).toString("hex");
@@ -830,9 +906,9 @@ export function createChatGptWebAdapter(
       let preparedBeyondMessage = false;
       const prepareWith = async (input: CodexParsedRequest) => {
         const compiled = compileChatGptWebPrompt(input, turnCapabilities, undefined, {
-          ...compileOptionsFor(), ...(resyncEnabled ? { contextResyncId: resyncId } : {}),
+          ...compileOptionsFor(input), ...(resyncEnabled ? { contextResyncId: resyncId } : {}),
         });
-        preparedBeyondMessage = compiled.contextFile !== undefined || compiled.stages !== undefined;
+        preparedBeyondMessage = compiled.contextFile !== undefined || (compiled.stages?.length ?? 0) > (compiled.opening ? 1 : 0);
         recordSentPrompt(compiled);
         return { ...compiled, release: () => {} };
       };
@@ -848,7 +924,10 @@ export function createChatGptWebAdapter(
           let attemptText = "";
           let attemptReused: boolean | undefined;
           const answer = await worker.run({
-            ...(mode.nativeTools ? { nativeToolDefinitions: parsed.context.tools ?? [] } : {}),
+            ...(mode.nativeTools ? { nativeToolDefinitions: canCall ? parsed.context.tools : [] } : {}),
+            ...(canCall ? {
+              replyConfirmation: { ...(resyncEnabled ? { contextResyncId: resyncId } : {}) },
+            } : {}),
             ...(resyncEnabled ? { textDelivery: "buffered" } : {}),
             uiLanguage: language,
             traceId,
@@ -885,9 +964,8 @@ export function createChatGptWebAdapter(
             catch (error) { await releaseRetainedConversation?.(); throw error; }
             if (reason) {
               await releaseRetainedConversation?.();
-              browserAbort.signal.throwIfAborted();
-              if (resyncAttempted) throw unreadableContextError();
-              if (attemptReused === false) {
+              if (replyRecovery({ kind: "resync", attempted: resyncAttempted, reused: attemptReused }, browserAbort.signal) !== "allow") {
+                if (resyncAttempted) throw unreadableContextError();
                 // A new conversation already received the complete current context. Sending the
                 // same context to another new conversation cannot supply what the model lacked.
                 diagnosticEvent("info", "browser.context_resync", { traceId, reason, attempt: 0, outcome: "not_repeated" });
@@ -902,21 +980,21 @@ export function createChatGptWebAdapter(
               submission.phase = "prepared";
               continue;
             }
-            if (resyncAttempted) {
-              const reply = parseNativeToolCallReply(answer, parsed.context.tools ?? []);
-              try { validateToolCallBatch(parsed, reply.calls.map(nativeBrokerRequest)); }
-              catch (error) { reply.issues.push({ callIndex: null, problem: String(error) }); }
-              if (reply.issues.length) {
-                await releaseRetainedConversation?.();
-                throw contextResyncError("context_resync_failed", language);
-              }
+            const decision = classifyNativeReply(parsed, answer);
+            if (decision.reply.issues.length) {
+              // Rejected decisions cannot enter the next retained conversation prefix.
+              await releaseRetainedConversation?.();
+              if (resyncAttempted) throw contextResyncError("context_resync_failed", language);
             }
+            pendingNativeReplies.set(nativeDelivery, { answer, contractId: nativeContractId(parsed), decision });
             text.push(answer);
+            if (decision.reply.issues.length) return answer;
           }
           return finalizeBrowserReply(Promise.resolve(answer), () => attemptReused);
         }
       };
       const browserTurn = cancellableBrowserTurn(nativeDelivery.run(runBrowser).catch(async error => {
+        if (error instanceof ChatGptIncompleteResponse) throw error;
         if (!resyncAttempted || browserAbort.signal.aborted
           || (error instanceof ChatGptWebAdapterError && ["client_cancelled", "queue_cancelled", "context_resync_invalid", "context_resync_failed"].includes(error.code))) throw error;
         await releaseRetainedConversation?.();
@@ -933,6 +1011,7 @@ export function createChatGptWebAdapter(
         usageInput: parsed,
         submission,
         get conversationKey() { return conversationKey; },
+        get conversationInputTokens() { return conversationInputTokens; },
         get contextResyncAttempted() { return resyncAttempted; },
         get contextResyncProgress() { return resyncAttempted ? contextResyncProgress(language) : undefined; },
         ...(releaseRetainedConversation ? { releaseRetainedConversation, releaseRetainedTurn } : {}),
@@ -959,7 +1038,7 @@ export function createChatGptWebAdapter(
           input,
           turnCapabilities,
           turnToken,
-          compileOptionsFor(),
+          compileOptionsFor(input),
         );
         // Publish only after preparation succeeds: otherwise its failure revokes the token
         // before the response observer uses it and masks the cause as an expired capability.
@@ -1002,7 +1081,9 @@ export function createChatGptWebAdapter(
       externalProgress,
       completionFence: {
         begin: async () => broker.beginCompletionFence(await token.promise),
-        commit: async (revision, browserReply) => broker.commitCompletionFence(await token.promise, revision, browserReply),
+        reserveTextContinuation: async (revision, attempt) => broker.reserveTextContinuation
+          ? broker.reserveTextContinuation(await token.promise, revision, attempt) : { state: "denied", reason: "unsupported" },
+        commit: async (revision, browserReply, reservationId) => broker.commitCompletionFence(await token.promise, revision, browserReply, reservationId),
       },
       authorizeMcpRecovery: async () => {
         // The worker calls this only after physical cleanup. Our deliberate retirement must
@@ -1036,6 +1117,7 @@ export function createChatGptWebAdapter(
       trace,
       text,
       usageInput: parsed,
+      get conversationInputTokens() { return conversationInputTokens; },
       ...(conversationKey ? { conversationKey } : {}),
       ...(releaseRetainedConversation ? { releaseRetainedConversation, releaseRetainedTurn } : {}),
       retireCapability: async () => {
@@ -1142,6 +1224,9 @@ export function createChatGptWebAdapter(
             const compactionNativeIdentity = extractChatGptTurnIdentity(parsed);
             let sharedSummary = existingStructuredCompactionRun(compactionExecutionKey);
             if (!sharedSummary) {
+              if (compactionNativeIdentity.threadId) await withAbort(nativeSubagentLifecycle.beforeAdmission(
+                getCodexHome(), compactionNativeIdentity.threadId,
+              ), incoming.abortSignal);
               sharedSummary = runStructuredCompactionOnce(
                 compactionExecutionKey,
                 {
@@ -1333,6 +1418,16 @@ export function createChatGptWebAdapter(
                 },
               );
             }
+            if (!manualRequest && configuredCapabilities.nativeToolsEnabled) {
+              try { observeNativeSubagent(parsed); }
+              catch (error) {
+                if (compactionNativeIdentity.threadId && compactionNativeIdentity.turnId) cancelStructuredCompactionNativeTurn(
+                  compactionNativeIdentity.threadId, compactionNativeIdentity.turnId,
+                  error instanceof Error ? error : new Error("Native lifecycle registration failed"),
+                );
+                throw error;
+              }
+            }
             emit({ type: "heartbeat" });
             let summary: string;
             try {
@@ -1405,14 +1500,20 @@ export function createChatGptWebAdapter(
         }
         const traceId = chatGptWebTraceId(provider, parsed);
         // A different key retires the owner's previous page before this round starts.
-        const nextConversationKey = retainedConversationKey(parsed, mode, turnCapabilities);
-        if (nextConversationKey && nextConversationKey !== chatGptConversationKey(parsed, executionNamespace)) {
-          diagnosticEvent("info", "browser.conversation_budget_rotated", { traceId });
-        }
+        const nextConversationKey = retainedConversationKey(parsed, mode);
         const nativeToolCallCorrection = nativeToolsTurn
           ? nativeToolCorrections.peek(retryKey)
           : undefined;
         const preservedFinal = chatGptTurnSessions.find(`${executionNamespace}:${chatGptTurnExecutionKey(parsed)}`);
+        const lifecycleHome = getCodexHome();
+        const lifecycleLineage = !manualRequest && configuredCapabilities.nativeToolsEnabled
+          ? extractChatGptThreadSpawnLineage(parsed) : undefined;
+        const committedReplay = preservedFinal?.runtime.handoff?.result?.terminal.kind === "final"
+          || chatGptTurnSessions.find(executionKey)?.settledOutcome()?.type === "final";
+        if (lifecycleLineage && !committedReplay) nativeSubagentLifecycle.assertCapacity(lifecycleHome, lifecycleLineage.threadId, nativeTurnId);
+        if (nativeIdentity.threadId && !committedReplay) {
+          await withAbort(nativeSubagentLifecycle.beforeAdmission(lifecycleHome, nativeIdentity.threadId), incoming.abortSignal);
+        }
         const session = (preservedFinal?.runtime.handoff?.result?.terminal.kind === "final" ? preservedFinal : undefined)
           ?? await chatGptTurnSessions.getOrCreateAfterOwnerRetirement(
           executionKey,
@@ -1427,7 +1528,20 @@ export function createChatGptWebAdapter(
           chatGptInstructionLineage(parsed),
           mode.localTools || mode.nativeTools ? { key: nextConversationKey } : undefined,
         );
+        if (lifecycleLineage && !committedReplay) {
+          try { observeNativeSubagent(parsed); }
+          catch (error) { session.cancel(error instanceof Error ? error : new Error("Native lifecycle registration failed")); throw error; }
+        }
         const roundKey = nativeRoundKey ?? chatGptTurnRoundKey(parsed);
+        const roundUsage = (evidence: ChatGptWebRoundEvidence): CodexUsage => {
+          const usage = estimateChatGptWebUsage(parsed, evidence, turnCapabilities, experimentalContextFiles,
+            experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined);
+          // At delivery the shared page already includes this answer and may have advanced again.
+          const input = session.runtime.conversationInputTokens;
+          if (input === undefined || input <= usage.inputTokens || parsed.modelId !== CHATGPT_WEB_MODEL_ID
+            || turnCapabilities.contextBudget !== "web" || turnCapabilities.experimentalContextTripleBudget === true) return usage;
+          return { ...usage, inputTokens: input, totalTokens: input + usage.outputTokens };
+        };
         const publicTextEvidence = new ChatGptPublicTextEvidence(traceId, roundKey);
         const deliverRoundEvents = (events: readonly AdapterEvent[]): void => {
           const journal = session.roundEvents(roundKey).slice(-events.length);
@@ -1468,14 +1582,14 @@ export function createChatGptWebAdapter(
           if (delivery.terminal.kind === "tools") {
             validateToolCallBatch(parsed, delivery.requests);
             emitRoundBatch(buffer => emitToolBatch(delivery.requests,
-              estimateChatGptWebUsage(parsed, { reasoning, toolRequests: delivery.requests }, turnCapabilities, experimentalContextFiles, experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined), buffer));
+              roundUsage({ reasoning, toolRequests: delivery.requests }), buffer));
           } else {
             validateToolCallBatch(parsed, []);
             const answer = delivery.terminal.answer;
             structuredOutputValidator?.(answer);
             emitRoundBatch(buffer => emitTextDeltas([answer], buffer));
             emitRoundBatch(buffer => emitBrowserCompletion({ type: "final", answer },
-              estimateChatGptWebUsage(parsed, { answer, reasoning }, turnCapabilities, experimentalContextFiles, experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined), buffer));
+              roundUsage({ answer, reasoning }), buffer));
           }
           session.completeRound(roundKey);
           chatGptWebTurnRetryPolicy.clear(retryKey);
@@ -1493,10 +1607,7 @@ export function createChatGptWebAdapter(
           let failureDetail: Record<string, unknown> = { category: "internal_error" };
           const queueDelivery = nativeQueueDeliveries.get(session.runtime);
           const retryAttempt = chatGptWebTurnRetryPolicy.attempt(retryKey);
-          const contract = { version: "native_tool_calls_v1", sourceId: createHash("sha256").update(JSON.stringify({
-            tools: parsed.context.tools ?? [], toolChoice: parsed.options.toolChoice,
-            parallelToolCalls: parsed.options.parallelToolCalls, outputFormat: parsed.options.outputFormat,
-          })).digest("hex") };
+          const contract = { version: "native_tool_calls_v1", sourceId: nativeContractId(parsed) };
           const deliveryDiagnostic = (outcome: "started" | "committed" | "returned" | "failed"): void =>
             diagnosticEvent(outcome === "failed" ? "warning" : "info", "browser.native_reply_delivery", {
               traceId: session.traceId, roundRef: diagnosticReference(roundKey), deliveryState, outcome,
@@ -1531,23 +1642,21 @@ export function createChatGptWebAdapter(
               queueDeliveryState = "response_written";
               deliveryDiagnostic("returned");
             };
-            const parsedReply = parseNativeToolCallReply(answer, parsed.context.tools ?? []);
-            if (parsedReply.issues.length === 0) {
-              try { validateToolCallBatch(parsed, parsedReply.calls.map(nativeBrokerRequest)); }
-              catch (error) { parsedReply.issues.push({ callIndex: null, category: "batch_constraints", problem: error instanceof Error ? error.message : String(error) }); }
-            }
-            if (parsedReply.calls.length > 0 && parsedReply.issues.length === 0) {
+            const pending = queueDelivery && pendingNativeReplies.get(queueDelivery);
+            if (queueDelivery) pendingNativeReplies.delete(queueDelivery);
+            const { reply: parsedReply, requests } = pending?.answer === answer && pending.contractId === contract.sourceId
+              ? pending.decision : classifyNativeReply(parsed, answer);
+            if (requests.length > 0 && parsedReply.issues.length === 0) {
               if (parsedReply.namespaceCompletions > 0) diagnosticEvent("info", "browser.native_tool_namespace_completed", {
                 traceId: session.traceId, count: parsedReply.namespaceCompletions, contract,
               });
-              const requests = parsedReply.calls.map(nativeBrokerRequest);
               const events: AdapterEvent[] = [];
               if (parsedReply.visibleText.length > 0) {
                 events.push({ type: "text_delta", text: parsedReply.visibleText, phase: "commentary" });
               }
               emitToolBatch(
                 requests,
-                estimateChatGptWebUsage(parsed, { reasoning, toolRequests: requests }, turnCapabilities, experimentalContextFiles, experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined),
+                roundUsage({ reasoning, toolRequests: requests }),
                 event => events.push(event),
               );
               commitReply(events);
@@ -1573,7 +1682,7 @@ export function createChatGptWebAdapter(
             emitTextDeltas([parsedReply.visibleText], event => events.push(event));
             emitBrowserCompletion(
               { type: "final", answer },
-              estimateChatGptWebUsage(parsed, { answer, reasoning }, turnCapabilities, experimentalContextFiles, experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined),
+              roundUsage({ answer, reasoning }),
               event => events.push(event),
             );
             commitReply(events);
@@ -1589,13 +1698,13 @@ export function createChatGptWebAdapter(
             const replay = session.roundEvents(roundKey);
             const delivery = nativeQueueDeliveries.get(session.runtime);
             const completedReply = session.roundCompleted(roundKey) && !session.roundFailure(roundKey)
-              && replay.some(event => event.type === "done");
+              && replay.some(event => event.type === "done" || event.type === "incomplete");
             try { replayEvents(replay, emit); }
             catch (error) {
               if (completedReply) await delivery?.report("write_failed");
               throw error;
             }
-            if (completedReply) await delivery?.report("response_written");
+            if (completedReply) await delivery?.report(replay.some(event => event.type === "incomplete") ? "response_incomplete" : "response_written");
             if (session.roundCompleted(roundKey)) {
               const failure = session.roundFailure(roundKey);
               if (failure) throw failure;
@@ -1660,7 +1769,7 @@ export function createChatGptWebAdapter(
               session.setFinalEvents(session.roundEvents(roundKey));
               emitRoundBatch(buffer => emitBrowserCompletion(
                 settled,
-                estimateChatGptWebUsage(parsed, { answer: settled.answer, reasoning }, turnCapabilities, experimentalContextFiles, experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined),
+                roundUsage({ answer: settled.answer, reasoning }),
                 buffer,
               ));
               session.completeRound(roundKey);
@@ -1682,7 +1791,7 @@ export function createChatGptWebAdapter(
                   if (replay.length === 0) emitRoundEvents(session.eventsForOutstandingReplay());
                   emitRoundBatch(buffer => emitToolBatch(
                     outstanding,
-                    estimateChatGptWebUsage(parsed, { reasoning, toolRequests: outstanding }, turnCapabilities, experimentalContextFiles, experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined),
+                    roundUsage({ reasoning, toolRequests: outstanding }),
                     buffer,
                   ));
                   session.completeRound(roundKey);
@@ -1787,7 +1896,7 @@ export function createChatGptWebAdapter(
                 }
                 emitRoundBatch(buffer => emitBrowserCompletion(
                   completedOutcome,
-                  estimateChatGptWebUsage(parsed, { answer: completedOutcome.answer, reasoning: roundReasoning }, turnCapabilities, experimentalContextFiles, experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined),
+                  roundUsage({ answer: completedOutcome.answer, reasoning: roundReasoning }),
                   buffer,
                 ));
                 session.completeRound(roundKey);
@@ -1845,7 +1954,7 @@ export function createChatGptWebAdapter(
                 session.setOutstanding(next.requests, roundReasoning, session.roundEvents(roundKey));
                 emitRoundBatch(buffer => emitToolBatch(
                   next.requests,
-                  estimateChatGptWebUsage(parsed, { reasoning: roundReasoning, toolRequests: next.requests }, turnCapabilities, experimentalContextFiles, experimentalSkillAttachments, mode.localTools ? mcpHandoffProtocol : undefined),
+                  roundUsage({ reasoning: roundReasoning, toolRequests: next.requests }),
                   buffer,
                 ));
                 session.completeRound(roundKey);
@@ -1856,6 +1965,46 @@ export function createChatGptWebAdapter(
             }
           });
         } catch (error) {
+          if (error instanceof ChatGptIncompleteResponse && !incoming.abortSignal?.aborted) {
+            // The browser/helper has finished its cleanup. This result carries only verified
+            // public text, but it never authorizes a tool batch or a compaction checkpoint.
+            await session.physicalSettlement;
+            await session.runExclusive(async () => {
+              const queueDelivery = nativeQueueDeliveries.get(session.runtime);
+              const prior = session.roundEvents(roundKey);
+              if (prior.some(event => event.type === "incomplete")) {
+                try { replayEvents(prior, emit); }
+                catch (deliveryError) { await queueDelivery?.report("write_failed"); throw deliveryError; }
+                await queueDelivery?.report("response_incomplete");
+                return;
+              }
+              const visible = parsed._compactionRequest ? ""
+                : nativeToolsTurn ? splitNativeToolCallBlocks(error.text).visibleText : error.text;
+              const alreadyEmitted = prior
+                .filter((event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta" && event.phase !== "commentary")
+                .map(event => event.text).join("");
+              if (!visible.startsWith(alreadyEmitted)) throw new Error("Incomplete ChatGPT text conflicts with previously delivered text", { cause: error });
+              const events: AdapterEvent[] = [];
+              emitTextDeltas([visible.slice(alreadyEmitted.length)], event => events.push(event));
+              events.push({ type: "incomplete", reason: error.reason, message: error.message, retryable: false, endTurn: false,
+                usage: roundUsage({ answer: visible, reasoning: session.roundReasoning(roundKey) }) });
+              // Canonical state is complete before touching a fallible observer. Reconnects replay
+              // this same incomplete result and can repair a failed delivery receipt without sending.
+              session.appendRoundEvents(roundKey, events);
+              session.completeRound(roundKey);
+              chatGptWebTurnRetryPolicy.clear(retryKey);
+              try {
+                deliverRoundEvents(events);
+              } catch (deliveryError) {
+                await queueDelivery?.report("write_failed");
+                throw deliveryError;
+              }
+              await queueDelivery?.report("response_incomplete");
+              diagnosticEvent("info", "browser.response_incomplete", { traceId, reason: error.reason,
+                chars: visible.length, continuationCount: error.continuationCount, compaction: parsed._compactionRequest === true });
+            });
+            return;
+          }
           if (incoming.abortSignal?.aborted && error instanceof DOMException && error.name === "AbortError") {
             if (session.runtime.manualControl) {
               // Zero Risk is user-driven and has no DOM observer that can distinguish continued

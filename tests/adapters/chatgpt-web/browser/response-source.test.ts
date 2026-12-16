@@ -50,6 +50,39 @@ test("replace modifies the candidate before commit; repeated strings are never d
   expect(result).toMatchObject({ state: "complete", text: "newnew" });
 });
 
+test("presentation list truncation preserves both completion and independent reference validation", () => {
+  for (const [field, size, type] of [["tool_icons", 0, "sources_footnote"], ["safe_urls", 1, "url"]] as const) {
+    const trim = { p: "/message/metadata/" + field, o: "truncate", v: size };
+    const prefix = [...begin(), { p: "", o: "patch", v: [
+      { p: "/message/content/parts/0", o: "append", v: "before" }, trim,
+      { p: "/message/content/parts/0", o: "append", v: " after" },
+    ] }];
+    expect(project(prefix).lifecycle().state).toBe("generating");
+    expect(project([...prefix, ...end()]).result()).toMatchObject({ state: "complete", text: "before after" });
+    const references = { p: "/message/metadata/content_references", o: "append", v: [{ type }] };
+    // The stream can inherit the previous batch operation without an explicit 'o'.
+    const fallback = project([...prefix, { v: [references, trim] }, ...end()]);
+    expect(fallback.lifecycle()).toMatchObject({ state: "complete", messageId: "answer-current" });
+    expect(fallback.result()).toEqual({ state: "rejected", kind: "unsupported", reason: "response_references_unsupported" });
+    expect(responseSourceBlocksFallback(fallback.result())).toBeFalse();
+    expect(project([...begin(), trim, ...end()]).lifecycle().state).toBe("complete");
+    expect(project([...prefix, { error: "server error" }, ...end()]).result())
+      .toMatchObject({ state: "rejected", reason: "response_upstream_error" });
+  }
+});
+
+test("malformed and semantic truncations cannot authorize completion", () => {
+  for (const [p, v] of [
+    ["/message/metadata/tool_icons", -1], ["/message/metadata/safe_urls", "0"],
+    ["/message/metadata/safe_urls", 1.5], ["/message/metadata/content_references", 0],
+    ["/message/metadata/safe_urls/0", 0], ["/message/content/parts/0", 1], ["/message/status", 0],
+  ]) {
+    const src = project([...begin(), { p: "", o: "patch", v: [{ p, o: "truncate", v }] }, ...end()]);
+    expect(src.result()).toMatchObject({ state: "rejected", reason: "response_patch_unsupported" });
+    expect(src.lifecycle().state).not.toBe("complete");
+  }
+});
+
 test("observed URL moderation metadata neither completes nor rewrites the bound answer", () => {
   // This control envelope was observed in authenticated DEV on 2026-10-19.
   // Its opaque link-check payload is not answer text or a completion receipt.
@@ -122,14 +155,14 @@ test("handoff does not mask unknown protocols, concealed mutations, identity con
   for (const event of ["delta", "future_event"]) {
     const source = new ChatGptResponseSource(binding);
     source.push(Buffer.from(`event: ${event}\ndata: ${JSON.stringify(handoff)}\n\n`));
-    expect(source.result()).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
-    expect(responseSourceBlocksFallback(source.result())).toBeTrue();
+    expect(source.result()).toMatchObject({ state: "rejected", reason: "response_event_unsupported", kind: "unsupported" });
+    expect(responseSourceBlocksFallback(source.result())).toBeFalse();
   }
   for (const value of [{ ...handoff, type: "future_handoff", end_turn: true }, { ...handoff, message: {} }, { ...handoff, c: 1 }, { ...handoff, status: "finished_successfully" },
     { ...handoff, metadata: { is_complete: true } }]) {
     const result = project([...begin(), value, ...end()]).result();
-    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
-    expect(responseSourceBlocksFallback(result)).toBeTrue();
+    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported", kind: "unsupported" });
+    expect(responseSourceBlocksFallback(result)).toBeFalse();
   }
   for (const [extra, reason] of [
     [[{ ...handoff, conversation_id: "foreign" }], "response_identity_mismatch"],
@@ -140,7 +173,7 @@ test("handoff does not mask unknown protocols, concealed mutations, identity con
   ] as const) {
     const result = project([...begin(), ...extra]).result();
     expect(result).toMatchObject({ state: "rejected", reason });
-    expect(responseSourceBlocksFallback(result)).toBeTrue();
+    expect(responseSourceBlocksFallback(result)).toBe(reason !== "response_event_unsupported");
   }
 });
 
@@ -267,7 +300,9 @@ test("optional terminal metadata does not override successful completion, identi
     [{ parent_id: "unbound-parent" }, "finished_successfully", "response_parent_unbound"],
   ] as const) {
     const result = project(candidate(metadata, status)).result();
-    expect(result).toEqual({ state: "rejected", reason });
+    expect(result).toMatchObject(reason === "response_output_limit"
+      ? { state: "incomplete", reason: "max_output_tokens", text: "complete answer", messageId: "answer-current" }
+      : { state: "rejected", reason });
     expect(responseSourceBlocksFallback(result)).toBe(true);
   }
   const noDone = project(candidate().slice(0, -1)).result();
@@ -290,13 +325,15 @@ test("the message marker does not freeze the response before DONE", () => {
     [{ p: "/message/status", o: "replace", v: "interrupted" }, "response_message_incomplete"],
   ] as const) {
     const result = project([...frames, negative, "[DONE]"]).result();
-    expect(result).toEqual({ state: "rejected", reason });
+    expect(result).toMatchObject(reason === "response_output_limit"
+      ? { state: "incomplete", reason: "max_output_tokens", text: "complete", messageId: "answer-current" }
+      : { state: "rejected", reason });
     expect(responseSourceBlocksFallback(result)).toBeTrue();
   }
   const unknown = project([...frames, { p: "/unsupported-projection", o: "replace", v: {} }, "[DONE]"]).result();
-  expect(unknown).toEqual({ state: "rejected", reason: "response_patch_unsupported" });
-  // An unknown structural patch cannot prove that a complete current answer survived.
-  expect(responseSourceBlocksFallback(unknown)).toBeTrue();
+  expect(unknown).toEqual({ state: "rejected", reason: "response_patch_unsupported", kind: "unsupported" });
+  // This source cannot prove survival; only an independently bound DOM answer can.
+  expect(responseSourceBlocksFallback(unknown)).toBeFalse();
   expect(project([...frames, "[DONE]", { p: "/message/content/parts/0", o: "append", v: "late" }]).result())
     .toEqual({ state: "rejected", reason: "response_after_termination" });
 });
@@ -309,7 +346,9 @@ test("removing optional completion metadata restores absence, not explicit failu
     expect(project(frames).result()).toMatchObject({ state: "complete", text: "complete answer" });
     for (const [key, value] of [["is_complete", false], ["finish_details", { type: "length" }], ["finish_details", null]]) {
       const negative = [...frames.slice(0, -2), { p: `/message/metadata/${key}`, o: "add", v: value }, ...frames.slice(-2)];
-      expect(project(negative).result()).toEqual({ state: "rejected", reason: JSON.stringify(value).includes("\"length\"") ? "response_output_limit" : "response_message_incomplete" });
+      expect(project(negative).result()).toMatchObject(JSON.stringify(value).includes("\"length\"")
+        ? { state: "incomplete", reason: "max_output_tokens", text: "complete answer" }
+        : { state: "rejected", reason: "response_message_incomplete" });
     }
   }
 });
@@ -394,7 +433,7 @@ test("completed descendant final supersedes an unfinished nonterminal commentary
 test("semantic failure does not erase observed termination or mask later identity/server failures", () => {
   const unknown = { type: "unknown-control", payload: "not-authorized", status: "failed" };
   const source = project([...begin(), unknown, ...end()]);
-  expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported" });
+  expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported", kind: "unsupported" });
   expect(source.facts()).toMatchObject({ done: false, streamComplete: false, observedDone: true, observedStreamComplete: true });
   for (const [late, reason] of [
     [{ conversation_id: "foreign" }, "response_identity_mismatch"],
@@ -446,8 +485,8 @@ test("a notification name or ping cannot conceal a delta, selection or terminal 
   for (const concealed of [{ ...toast, v: "hidden" }, { ...toast, end_turn: true }, { type: "perf_stats", p: "/message/status", o: "replace", v: "x" },
     { type: "perf_stats", status: "finished_successfully" }]) {
     const result = project([...begin(), answer("Answer"), concealed, ...end()]).result();
-    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
-    expect(responseSourceBlocksFallback(result)).toBeTrue();
+    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported", kind: "unsupported" });
+    expect(responseSourceBlocksFallback(result)).toBeFalse();
   }
   for (const value of [{ type: "toast", level: "warning", message: "x" }, { v: "hidden" }]) {
     const result = projectBuffers([wire(begin()), named("ping", value), wire([answer("Answer"), ...end()])]).result();
@@ -472,8 +511,8 @@ test("content reference patches reach the bound public message before content pr
     .toMatchObject({ state: "complete", text: "Plain" });
   for (const malformed of [patch({ op: "remove" }), patch({ content_references: ["x"] }), patch({ message_id: "" }), patch({ v: "hidden" })]) {
     const result = project([...begin(), answer("Plain"), malformed, ...end()]).result();
-    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported" });
-    expect(responseSourceBlocksFallback(result)).toBeTrue();
+    expect(result).toMatchObject({ state: "rejected", reason: "response_event_unsupported", kind: "unsupported" });
+    expect(responseSourceBlocksFallback(result)).toBeFalse();
   }
 });
 
@@ -494,6 +533,22 @@ test("writing-block patches and unknown presentation events defer the answer to 
     .toMatchObject({ state: "complete", text: "Answer" });
 });
 
+test("unsupported projection still observes later identity, server and terminal failures", () => {
+  for (const bad of [
+    { type: "error" },
+    { conversation_id: "foreign" },
+    { message: message({ status: "finished_partial" }) },
+    { p: "/message/metadata/finish_details/type", o: "replace", v: "max_tokens" },
+    { p: "/message/metadata/finish_details", o: "replace", v: { type: "length" } },
+    { p: "/message/metadata/is_complete", o: "replace", v: false },
+    { p: "/message/status", o: "replace", v: "interrupted" },
+  ]) {
+    const source = project([...begin(), { type: "new_protocol", status: "unknown" }, bad, ...end()]);
+    expect(responseSourceBlocksFallback(source.result())).toBeTrue();
+    expect(source.result().state).toBe("rejected");
+  }
+});
+
 test("deferral to DOM never hides positive failure evidence", () => {
   const unknown = { type: "future_effect" };
   for (const [frames, reason] of [
@@ -505,7 +560,7 @@ test("deferral to DOM never hides positive failure evidence", () => {
   ] as Array<[unknown[], string]>) {
     const result = project(frames).result();
     expect(result).toMatchObject({ state: "rejected", reason });
-    expect(responseSourceBlocksFallback(result)).toBeTrue();
+    expect(responseSourceBlocksFallback(result)).toBe(reason !== "response_event_unsupported");
   }
   const source = new ChatGptResponseSource(binding);
   source.push(named("future_event", unknown));

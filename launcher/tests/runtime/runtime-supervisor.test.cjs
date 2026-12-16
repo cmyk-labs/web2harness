@@ -106,6 +106,191 @@ test("streamed shutdown verifies stale PID ownership and independent leaf comple
   await assert.rejects(recoveryFixture().readShutdownProgress(wrongOwner, process.pid, new AbortController()), /ownership is invalid/);
 });
 
+function failedShutdownFixture(t, records) {
+  const { EventEmitter } = require("node:events");
+  const supervisor = recoveryFixture();
+  const child = Object.assign(new EventEmitter(), { pid: 424242, exitCode: null, signalCode: null });
+  const config = { mode: "browser-only", host: "127.0.0.1", port: 1, controlToken: "fixture-control" };
+  const actions = [], states = [];
+  supervisor.daemon = child;
+  supervisor.readConfig = () => config;
+  supervisor.readState = () => null;
+  supervisor.tryWriteState = (status, message) => { states.push({ status, message }); return true; };
+  supervisor.clearState = () => actions.push("clear");
+  // Even a still-responsive old daemon must not be resumed after a terminal result.
+  supervisor.proxyHealth = async () => true;
+  supervisor.acquireDrain = async () => { actions.push("drain"); return true; };
+  supervisor.waitForProxy = async () => {};
+  supervisor.waitForPortRelease = async () => {
+    assert.notEqual(child.exitCode, null, "port release must follow owned child exit");
+    actions.push("port-released");
+  };
+  supervisor.startDaemon = async () => {
+    assert.notEqual(child.exitCode, null, "replacement must follow owned child exit");
+    actions.push("start");
+    supervisor.daemon = { pid: child.pid + 1, exitCode: null, signalCode: null };
+  };
+  // No real process is spawned, signalled, or probed by these lifecycle fixtures.
+  t.mock.method(process, "kill", (_pid, signal) => { assert.equal(signal, 0); return true; });
+  t.mock.method(globalThis, "fetch", async url => {
+    const action = new URL(url).pathname.split("/").at(-1);
+    actions.push(action);
+    if (action === "resume") return Response.json({ status: "ok", accepting_turns: true });
+    assert.equal(action, "shutdown");
+    return new Response((records ?? [
+      { type: "accepted", pid: child.pid },
+      { type: "result", status: "failed", pid: child.pid },
+    ]).map(record => JSON.stringify(record) + "\n").join(""), {
+      headers: { "content-type": "application/x-ndjson" },
+    });
+  });
+  child.once("exit", code => {
+    actions.push(`exit:${code}`);
+    supervisor.lastChildFailure.daemon = `daemon exited (${code})`;
+    if (supervisor.daemon === child) supervisor.daemon = null;
+  });
+  const exit = (code = 1) => {
+    if (child.exitCode !== null) return;
+    child.exitCode = code;
+    child.emit("exit", code, null);
+  };
+  return { supervisor, child, config, actions, states, exit };
+}
+
+test("failed shutdown waits for the owned child exit before restoring and preserves cleanup failure", async t => {
+  const f = failedShutdownFixture(t);
+  let finished = false;
+  const result = f.supervisor.stopForSetup().catch(error => error).finally(() => { finished = true; });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(finished, false, "terminal failure must not skip the process-exit stage");
+    assert.deepEqual(f.actions, ["drain", "shutdown"]);
+    assert.ok(f.child.listenerCount("exit") > 1);
+    assert.equal(f.supervisor.expectedExits.has(f.child), true);
+    f.exit();
+    const error = await result;
+    assert.match(error.message, /^Daemon shutdown cleanup failed/);
+    assert.match(error.message, /daemon exited \(1\)/);
+    assert.equal(error.cause.cause.message, "Daemon shutdown cleanup failed");
+    assert.equal(error.cause.cause.pid, f.child.pid);
+    assert.equal(f.actions.includes("resume"), false);
+    assert.ok(f.actions.indexOf("start") > f.actions.indexOf("exit:1"));
+    assert.equal(f.supervisor.daemon.pid, f.child.pid + 1);
+    assert.deepEqual(f.states.at(-1), { status: "ready", message: error.message });
+    assert.equal(f.child.listenerCount("exit"), 0);
+    assert.equal(f.child.listenerCount("close"), 0);
+  } finally {
+    f.exit();
+    await result;
+  }
+});
+
+test("failed shutdown exit timeout stays failed and cannot resume or reuse the irreversible daemon", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = failedShutdownFixture(t);
+  const result = f.supervisor.stopForSetup().catch(error => error);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(30_000);
+    const error = await result;
+    assert.match(error.message, /^Daemon shutdown cleanup failed/);
+    assert.match(error.message, /daemon did not stop within 30000ms/);
+    assert.equal(f.supervisor.daemon, f.child);
+    assert.equal(f.supervisor.expectedExits.has(f.child), true);
+    assert.deepEqual(f.actions, ["drain", "shutdown"]);
+    assert.equal(f.states.at(-1).status, "failed");
+    await assert.rejects(RuntimeSupervisor.prototype.startDaemon.call(f.supervisor, f.config), /shutdown.*cannot be resumed/);
+    assert.deepEqual(f.actions, ["drain", "shutdown"]);
+    assert.equal(f.child.listenerCount("close"), 0);
+  } finally {
+    f.exit();
+    await result;
+  }
+});
+
+test("failed shutdown startup cleanup does not resume an already terminated daemon", async t => {
+  const f = failedShutdownFixture(t);
+  const result = f.supervisor.cleanupFailedStart(f.config).catch(error => error);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(f.actions, ["drain", "shutdown"]);
+    f.exit();
+    const error = await result;
+    assert.match(error.message, /^Daemon shutdown cleanup failed/);
+    assert.match(error.message, /daemon exited \(1\)/);
+    assert.equal(f.actions.includes("resume"), false);
+    assert.equal(f.actions.includes("start"), false);
+  } finally {
+    f.exit();
+    await result;
+  }
+});
+
+test("failed shutdown preserves port release failure and refuses replacement", async t => {
+  const f = failedShutdownFixture(t);
+  f.supervisor.waitForPortRelease = async () => { throw new Error("fixture port still owned"); };
+  const result = f.supervisor.stopForSetup().catch(error => error);
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    f.exit();
+    const error = await result;
+    assert.match(error.message, /^Daemon shutdown cleanup failed/);
+    assert.match(error.message, /daemon exited \(1\)/);
+    assert.match(error.message, /fixture port still owned/);
+    assert.equal(f.actions.includes("resume"), false);
+    assert.equal(f.actions.includes("start"), false);
+    assert.equal(f.states.at(-1).status, "failed");
+  } finally {
+    f.exit();
+    await result;
+  }
+});
+
+for (const [label, records, expected] of [
+  ["mismatched acceptance", [{ type: "accepted", pid: 424243 }, { type: "result", status: "failed", pid: 424242 }], /ownership is invalid/],
+  ["mismatched result", [{ type: "accepted", pid: 424242 }, { type: "result", status: "failed", pid: 424243 }], /ownership is invalid/],
+  ["unknown status", [{ type: "accepted", pid: 424242 }, { type: "result", status: "unknown", pid: 424242 }], /status is invalid/],
+  ["missing result", [{ type: "accepted", pid: 424242 }], /without completion evidence/],
+]) test(`failed shutdown does not infer a terminal failure from ${label}`, async t => {
+  const f = failedShutdownFixture(t, records);
+  f.supervisor.waitForChildExit = async () => assert.fail("unverified terminal result cannot enter the exit stage");
+  await assert.rejects(f.supervisor.shutdownDaemon(f.config), expected);
+  assert.equal(f.supervisor.daemon, f.child);
+  assert.deepEqual(f.actions, ["shutdown"]);
+});
+
+test("failed shutdown error text alone is not terminal ownership evidence", async t => {
+  const f = failedShutdownFixture(t);
+  const original = new Error("Daemon shutdown cleanup failed");
+  f.supervisor.control = async () => { throw original; };
+  f.supervisor.waitForChildExit = async () => assert.fail("ordinary errors must not enter the exit stage");
+  await assert.rejects(f.supervisor.shutdownDaemon(f.config), error => error === original);
+  assert.equal(f.supervisor.daemon, f.child);
+});
+
+for (const exitCode of [0, 1]) test(`terminal shutdown success still waits for exit and preserves exit code ${exitCode}`, async t => {
+  const f = failedShutdownFixture(t, [
+    { type: "accepted", pid: 424242 },
+    { type: "result", status: "ok", pid: 424242 },
+  ]);
+  let finished = false;
+  const result = f.supervisor.shutdownDaemon(f.config).catch(error => error).finally(() => { finished = true; });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(finished, false);
+    assert.deepEqual(f.actions, ["shutdown"]);
+    f.exit(exitCode);
+    const error = await result;
+    if (exitCode === 0) assert.equal(error, undefined);
+    else assert.match(error.message, /^daemon exited \(1\)$/);
+    assert.deepEqual(f.actions, ["shutdown", `exit:${exitCode}`, "port-released"]);
+    assert.equal(f.supervisor.daemon, null);
+  } finally {
+    f.exit(exitCode);
+    await result;
+  }
+});
+
 for (const status of [401, 403]) test(`daemon recovery cannot bypass a retained tunnel HTTP ${status} failure`, async () => {
   const supervisor = recoveryFixture(), config = { mode: "mcp-bridge" };
   supervisor.readConfig = () => config;
@@ -1721,6 +1906,30 @@ test("launcher restarts the daemon when a failed stop already terminated the dra
   assert.deepEqual(result, { status: "restarted", pid: 123_456_782 });
   assert.equal(portReleased, 1);
   assert.equal(starts, 1);
+});
+
+test("a daemon that exits during its health probe is restarted, and one that survives it is a fault", async () => {
+  const supervisorFor = () => new RuntimeSupervisor({
+    app: { getVersion: () => "0.2.0", isPackaged: false },
+    logger: { info() {}, warn() {}, error() {} },
+    sourceRoot: os.tmpdir(),
+    coreHome: os.tmpdir(),
+    browserDescriptorPath: path.join(os.tmpdir(), "launcher.json"),
+  });
+  const exiting = supervisorFor();
+  const child = { pid: process.pid, exitCode: null, signalCode: null };
+  exiting.daemon = child;
+  exiting.proxyHealth = async () => { child.exitCode = 1; return false; };
+  exiting.waitForPortRelease = async () => {};
+  exiting.startDaemon = async () => { exiting.daemon = { pid: 123_456_783, exitCode: null, signalCode: null }; };
+  assert.deepEqual(await exiting.restoreDrainedDaemon({}), { status: "restarted", pid: 123_456_783 });
+
+  const surviving = supervisorFor();
+  surviving.daemon = { pid: process.pid, exitCode: null, signalCode: null };
+  surviving.proxyHealth = async () => false;
+  surviving.waitForChildExit = async () => { throw new Error("still running"); };
+  surviving.startDaemon = async () => { throw new Error("must not start a second daemon"); };
+  await assert.rejects(surviving.restoreDrainedDaemon({}), /still alive but no longer provides matching health evidence/);
 });
 
 test("launcher marks compensation ready only after both owned runtime processes pass health checks", async () => {

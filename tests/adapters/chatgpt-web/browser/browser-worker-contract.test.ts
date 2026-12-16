@@ -1757,7 +1757,7 @@ for (const captureScreenshots of [false, true]) test(`connector failure persists
     expect(screenshots).toBe(captureScreenshots ? 4 : 0);
     expect(files.filter(name => name.endsWith(".png"))).toHaveLength(screenshots);
     const checkpoints = files
-      .filter(name => name.endsWith(".json"))
+      .filter(name => /^\d+-.*\.json$/.test(name))
       .sort()
       .map(name => JSON.parse(readFileSync(join(diagnosticsRoot, traceDirectory!, name), "utf8")));
     expect(checkpoints.map(checkpoint => checkpoint.checkpoint)).toEqual([
@@ -1811,9 +1811,10 @@ for (const useSavedChats of [false, true]) test(`connector verification preserve
 
     expect(result).toBe("Codex Native2 DEV");
     expect(calls).toEqual(["prepare", "select", "clear"]);
-    const [traceDirectory] = readdirSync(diagnosticsRoot);
+    const traceDirectory = readdirSync(diagnosticsRoot).find(name => name.startsWith("verify_success_contract-"));
+    expect(traceDirectory).toBeDefined();
     const checkpoints = readdirSync(join(diagnosticsRoot, traceDirectory!))
-      .filter(name => name.endsWith(".json"))
+      .filter(name => /^\d+-.*\.json$/.test(name))
       .sort()
       .map(name => JSON.parse(readFileSync(join(diagnosticsRoot, traceDirectory!, name), "utf8")))
       .map(checkpoint => checkpoint.checkpoint);
@@ -1970,7 +1971,7 @@ test("tool-capable prompts use the shared Playwright connector selection before 
     url: () => "https://chatgpt.com/?temporary-chat=true",
     getByRole: personalizedTemporaryChatRole,
     getByText: () => ({ exactConnectorLabel: true }),
-    locator: (selector: string) => selector === '[role="dialog"]' ? dialogPage("").page.locator(selector) : selector.includes("__menu-item")
+    locator: (selector: string) => selector.includes('[role="dialog"]') ? dialogPage("").page.locator(selector) : selector.includes("__menu-item")
       ? { filter: () => appResult, evaluateAll: async () => [] }
       : (() => { throw new Error(`Unexpected locator: ${selector}`); })(),
   };
@@ -2500,7 +2501,7 @@ function thinkSlashFixture() {
     waitFor: async () => { if (!state.optionCount) throw new Error("Think command is unavailable"); } };
   const rows = { filter: () => rows, first: () => row, count: async () => state.optionCount };
   const popup = { filter: () => popup, locator: () => rows, count: async () => state.popupCount };
-  const page = { locator: (selector: string) => selector === '[role="dialog"]' ? dialogPage("").page.locator(selector) : popup };
+  const page = { locator: (selector: string) => selector.includes('[role="dialog"]') ? dialogPage("").page.locator(selector) : popup };
   const composer = {
     filter: () => composer, first: () => composer, locator: () => composerForm,
     evaluate: async () => ({ text: state.draft.trim(), connectors: [...state.connectors] }),
@@ -2704,6 +2705,29 @@ test.each([
     message: "ChatGPT rate limit: too many requests. Try again in a few minutes.",
   });
   expect(fixture.pressed).toEqual(["Enter"]);
+});
+
+test("unusual-activity alerts stop without dismissal or automatic retry", async () => {
+  const fixture = dialogPage("Our systems have detected unusual activity coming from your system. Please try again later.");
+  await expect(throwIfChatGptRateLimitDialog(fixture.page)).rejects.toMatchObject({
+    status: 429, code: "rate_limit_exceeded", retryable: false,
+  });
+  expect(fixture.pressed).toEqual([]);
+  const attach = (ChatGptBrowserWorker.prototype as any).attachPrompt;
+  await expect(attach.call({ activeComposer: async () => { throw new Error("must not touch composer"); } },
+    fixture.page, "must not send", false)).rejects.toMatchObject({ code: "rate_limit_exceeded", retryable: false });
+  expect(fixture.pressed).toEqual([]);
+});
+
+test("bound response unusual-activity errors are account failures, not retryable server failures", async () => {
+  const text = "Our systems have detected unusual activity coming from your system. Please try again later.";
+  const failure = dialogPage(text, "Retry", true);
+  await expect(throwIfChatGptTerminalErrorAlert(failure.page)).rejects.toMatchObject({
+    status: 429, code: "rate_limit_exceeded", retryable: false,
+  });
+  expect(failure.pressed).toEqual([]);
+  // A normal answer quoting this text does not prove an account restriction.
+  await throwIfChatGptTerminalErrorAlert(dialogPage(text, "", false).page);
 });
 
 test("submission acceptance reports a rate-limit dialog that appears after Enter", async () => {
@@ -3023,7 +3047,11 @@ test("sequential effort hydration keeps 110s container and 20s input waits indep
     if (delay !== undefined) ids.push(schedule(delay, () => finish()));
     // Model real locator behavior: a positive watcher timeout must actually reject
     // the race, so the former 120s aggregate cap fails this 130s hydration sequence.
-    if (options.timeout > 0) ids.push(schedule(options.timeout, () => finish(new Error("Fixture locator timed out"))));
+    if (options.timeout > 0) ids.push(schedule(options.timeout, () => {
+      const timeout = new Error("Fixture locator timed out");
+      timeout.name = "TimeoutError";
+      finish(timeout);
+    }));
     options.signal.addEventListener("abort", abort, { once: true });
     if (options.signal.aborted) abort();
   });
@@ -3046,7 +3074,7 @@ test("sequential effort hydration keeps 110s container and 20s input waits indep
     filter() { return this; }, isVisible: async () => true, locator: () => slider,
     evaluate: async () => ({ min: "0", max: "3", value: "2", locks: ["false", "false", "false", "false"] }),
     waitFor: (options: { timeout: number; signal: AbortSignal }) => {
-      expect(options.timeout).toBe(120_000); started(); return wait(110_000, options);
+      expect(options.timeout).toBe(15_000); started(); return wait(110_000 - now, options);
     },
   };
   const alert = {
@@ -3078,6 +3106,42 @@ test("sequential effort hydration keeps 110s container and 20s input waits indep
   } finally { clock.mockRestore(); }
 });
 
+test("a closed effort menu is reopened a fixed number of times and other failures end the wait", async () => {
+  const timeout = new Error("Fixture locator timed out");
+  timeout.name = "TimeoutError";
+  for (const [failure, expected] of [[timeout, 8], [new Error("Target closed"), 1]] as const) {
+    let waits = 0;
+    const control = {
+      filter() { return this; }, first() { return this; }, count: async () => 1, waitFor: async () => {},
+      getAttribute: async (name: string) => name === "aria-expanded" ? "true" : null,
+      innerText: async () => "High",
+      evaluateAll: async (read: (nodes: any[]) => unknown) => read([{ id: "owned-control", getAttribute: (name: string) =>
+        name === "aria-expanded" ? "true" : name === "aria-controls" ? "owned-menu" : null }]),
+    };
+    const container = {
+      filter() { return this; }, isVisible: async () => true, locator: () => ({ waitFor: async () => {} }),
+      waitFor: async () => { waits++; throw failure; },
+    };
+    const alert = {
+      filter() { return this; }, last() { return this; }, isVisible: async () => false,
+      waitFor: ({ signal }: { signal: AbortSignal }) => new Promise<void>((_, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("Fixture wait aborted", "AbortError")), { once: true });
+      }),
+    };
+    const composer = { locator: () => ({ locator: () => control }), isEditable: async () => true };
+    const page = {
+      url: () => "https://chatgpt.com/?temporary-chat=true",
+      keyboard: { press: async () => {} },
+      locator: (selector: string) => selector.includes("data-model-reasoning-effort-slider") ? container : alert,
+    };
+    const worker = Object.assign(Object.create(ChatGptBrowserWorker.prototype), { activeComposer: async () => composer });
+    await expect(worker.selectModelAndEffort(page, "gpt-5.6-sol", "high", {
+      localToolsEnabled: false, solAvailable: true, extraHighAvailable: true, proAvailable: false,
+    })).rejects.toThrow();
+    expect(waits).toBe(expected);
+  }
+});
+
 test("effort menu waiting stops when ChatGPT reports an expired session", async () => {
   const neverVisible = new Promise<void>(() => {});
   let waitingForSliderInput = false;
@@ -3107,7 +3171,9 @@ test("effort menu waiting stops when ChatGPT reports an expired session", async 
     waitFor: async () => {},
   };
   const sessionAlert = {
-    filter() { return this; },
+    filter({ hasText }: { hasText: RegExp }) {
+      return hasText.test("Your session has expired. Please log in again to continue using the app.") ? this : hiddenDialog;
+    },
     last() { return this; },
     waitFor: async () => {},
     isVisible: async () => true,
@@ -3131,6 +3197,7 @@ test("effort menu waiting stops when ChatGPT reports an expired session", async 
   const selection = selectModelAndEffort.call({
     activeComposer: async () => composer,
   }, {
+    url: () => "https://chatgpt.com/?temporary-chat=true",
     locator: (selector: string) => {
       if (selector.includes('[role="alert"]')) return sessionAlert;
       if (selector.includes('[role="menu"]') || selector.includes("composer-intelligence-picker-content")) return effortMenu;
@@ -3289,9 +3356,13 @@ test("manual ChatGPT connector approval pauses and resumes the same browser turn
 
 test("an unanswered ChatGPT connector approval is denied instead of aborting the turn", async () => {
   const fixture = toolConfirmationPage();
-
-  expect(await resolveChatGptToolConfirmation(fixture.page, "Codex Native", false, undefined, 2)).toBeTrue();
+  const lines: string[] = [];
+  const log = spyOn(console, "error").mockImplementation((line: unknown) => { lines.push(String(line)); });
+  try {
+    expect(await resolveChatGptToolConfirmation(fixture.page, "Codex Native", false, undefined, 2)).toBeTrue();
+  } finally { log.mockRestore(); }
   expect(fixture.pressed).toEqual(["Deny:Enter"]);
+  expect(lines.some(line => line.includes("browser.tool_confirmation_denied"))).toBeTrue();
 });
 
 test("explicit connector auto-approval still selects Allow once", async () => {
@@ -3551,8 +3622,10 @@ test("diagnostic capture serializes safe caret structure without draft or select
       } as unknown as Page;
       await diagnostics.capture(page, kind);
     }
-    const traceDirectory = join(directory, readdirSync(directory)[0]!);
-    const files = readdirSync(traceDirectory).filter(name => name.endsWith(".json"));
+    const traceName = readdirSync(directory).find(name => name.startsWith("caret_fixture-"));
+    expect(traceName).toBeDefined();
+    const traceDirectory = join(directory, traceName!);
+    const files = readdirSync(traceDirectory).filter(name => /^\d+-.*\.json$/.test(name));
     expect(files).toHaveLength(4);
     for (const file of files) {
       const encoded = readFileSync(join(traceDirectory, file), "utf8");

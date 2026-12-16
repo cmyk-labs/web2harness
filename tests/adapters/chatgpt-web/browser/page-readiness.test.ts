@@ -8,7 +8,8 @@ import { createHash } from "node:crypto";
 import type { Page, Locator } from "playwright-core";
 import { ChatGptPreparationRecovery, CHATGPT_UNSUBMITTED_PREPARATION,
   preparationError, proveUnsubmittedPreparation, waitForChatGptReadiness, type ChatGptReadinessSnapshot } from "../../../../src/adapters/chatgpt-web/browser/page-readiness";
-import { ChatGptBrowserWorker, type BrowserTurn } from "../../../../src/adapters/chatgpt-web/browser/browser-worker";
+import { ChatGptBrowserWorker, CHATGPT_MODEL_CONTROL_UNAVAILABLE_MESSAGE, type BrowserTurn } from "../../../../src/adapters/chatgpt-web/browser/browser-worker";
+import { ChatGptIncompleteResponse, ChatGptWebAdapterError } from "../../../../src/adapters/chatgpt-web/adapter-error";
 import { ChatGptExternalTurnProgress } from "../../../../src/adapters/chatgpt-web/tools/turn-progress";
 import { ChatGptTurnEvidence } from "../../../../src/adapters/chatgpt-web/browser/turn-evidence";
 import { StandaloneRequestQueue } from "../../../../src/browser/standalone-request-queue";
@@ -283,6 +284,38 @@ test("real queue releases failed preparation before re-admission, preserves budg
         allowPreparationRecovery: scenario !== "generic-retry" }));
       expect(attempts).toBe(scenario === "exhausted" ? 2 : 1);
       expect(queue.snapshot()).toMatchObject({ active: 0, waiting: 0 });
+    }
+    for (const scenario of ["page-unprepared", "page-after-send"] as const) {
+      const scenarioKey = createHash("sha256").update(`page-${scenario}`).digest("hex");
+      let attempts = 0;
+      (worker as any).runExclusive = async (current: BrowserTurn) => {
+        attempts++;
+        if (scenario === "page-after-send") await current.onSendActivated?.();
+        if (attempts > 1) return "done";
+        throw new Error("ChatGPT browser surface did not expose an operational viewport: timeout");
+      };
+      const round = { ...turn, traceId: scenario, preparationKey: scenarioKey, scheduling: { ...turn.scheduling!, id: scenarioKey } };
+      if (scenario === "page-unprepared") expect(await worker.run(round)).toBe("done");
+      else await rejects(worker.run(round));
+      expect(attempts).toBe(scenario === "page-unprepared" ? 2 : 1);
+    }
+    for (const scenario of ["controls", "incomplete", "sent-then-failed", "retained", "signed-out"] as const) {
+      const scenarioKey = createHash("sha256").update(`compaction-${scenario}`).digest("hex");
+      let attempts = 0;
+      (worker as any).runExclusive = async (current: BrowserTurn) => {
+        attempts++;
+        if (scenario === "sent-then-failed") await current.onSendActivated?.();
+        if (attempts > 1) return "summary";
+        if (scenario === "incomplete") throw new ChatGptIncompleteResponse("摘要", "continuation_failed", 2, "en");
+        if (scenario === "signed-out") throw preparationError("chatgpt_sign_in_required");
+        throw new ChatGptWebAdapterError(CHATGPT_MODEL_CONTROL_UNAVAILABLE_MESSAGE, { status: 502, errorType: "server_error", code: "upstream_server_error", retryable: false });
+      };
+      const compaction = { ...turn, traceId: `compaction-${scenario}`, preparationKey: scenarioKey, compaction: true, allowPreparationRecovery: false,
+        ...(scenario === "retained" ? { retainConversation: true } : {}), scheduling: { ...turn.scheduling!, id: scenarioKey } };
+      const repeats = !["retained", "signed-out"].includes(scenario);
+      if (repeats) expect(await worker.run(compaction)).toBe("summary");
+      else await rejects(worker.run(compaction));
+      expect(attempts).toBe(repeats ? 2 : 1);
     }
   } finally {
     await queue.close();

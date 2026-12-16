@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fetchNativeCodex, nativeProxyFromPac } from "../../src/codex/native-network";
 import { LAUNCHER_BROWSER_IDLE_URL } from "../../src/browser/launcher-client";
+import { runInIsolatedNetworkProcess } from "../fixtures/isolated-network-process";
 
 const envKeys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
   "NO_PROXY", "no_proxy", "WEB2HARNESS_BROWSER_HOST_DESCRIPTOR"];
@@ -26,6 +27,8 @@ test("native proxy selection preserves Chromium's first route and rejects protoc
 
 // Three negative network probes may each consume their two-second request deadline.
 test("native fetch reaches a proxy-only target, refreshes routing, and never retries a failed route", async () => {
+  if (await runInIsolatedNetworkProcess(import.meta.path,
+    "native fetch reaches a proxy-only target, refreshes routing, and never retries a failed route")) return;
   for (const key of envKeys) delete process.env[key];
   const root = mkdtempSync(join(tmpdir(), "native-network-"));
   const calls: { url: string; authorization: string | null; body: string }[] = [];
@@ -99,4 +102,4 @@ test("native fetch reaches a proxy-only target, refreshes routing, and never ret
     proxy.stop(true);
     rmSync(root, { recursive: true, force: true });
   }
-}, 15_000);
+}, 25_000);

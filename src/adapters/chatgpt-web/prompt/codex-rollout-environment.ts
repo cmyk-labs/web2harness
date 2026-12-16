@@ -11,11 +11,13 @@ import {
   realpathSync,
 } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve, toNamespacedPath } from "node:path";
+import { isWithinRoot } from "./relative-path";
 import { isDeepStrictEqual } from "node:util";
 import { expandUserPath } from "../../../config";
 import { findTopLevelAssignment } from "../../../codex/integration-document";
 import type { CodexTool } from "../../../types";
 import type {
+  ChatGptEnvironmentClaim,
   ChatGptRootThreadMetadata,
   ChatGptThreadSpawnLineage,
   ChatGptTurnEnvironment,
@@ -48,7 +50,7 @@ function pathIdentity(value: string): string {
 
 function contains(root: string, path: string): boolean {
   const rel = relative(pathIdentity(root), pathIdentity(path));
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return isWithinRoot(rel);
 }
 
 function matchesAgentPath(value: unknown, expected: string): boolean {
@@ -87,6 +89,7 @@ function configuredSqliteHome(codexHome: string, explicit?: string): string {
 function indexedRollout(
   sqliteHome: string,
   identity: RolloutIdentity,
+  allowClosedForLifecycle = false,
 ): IndexedRollout {
   const databasePath = join(sqliteHome, "state_5.sqlite");
   if (!existsSync(databasePath)) return { kind: "unavailable" };
@@ -109,7 +112,8 @@ function indexedRollout(
     const child = "parentThreadId" in identity;
     const matchesOwner = child
       ? matchesAgentPath(row.agent_path, identity.agentName)
-        && row.parent_thread_id === identity.parentThreadId && row.status === "open"
+        && row.parent_thread_id === identity.parentThreadId
+        && (row.status === "open" || (allowClosedForLifecycle && row.status === "closed"))
       : row.parent_thread_id == null && (row.agent_path == null || row.agent_path === "/root");
     if (typeof row.rollout_path !== "string" || !matchesOwner) {
       throw new Error(`Codex state does not authenticate the requested ${child ? "subagent" : "root thread"} rollout`);
@@ -194,7 +198,9 @@ function firstRolloutRecord(fd: number, size: number): Record<string, unknown> {
   throw new Error("Codex rollout has no complete session metadata record");
 }
 
-function latestTurnContext(fd: number, size: number): Record<string, unknown> | undefined {
+function latestRolloutPayload(fd: number, size: number, type: "turn_context" | "compacted" | "world_state",
+  matches: (payload: Record<string, unknown> | undefined) => boolean = () => true,
+): Record<string, unknown> | undefined {
   let position = size;
   let carry = Buffer.alloc(0);
   let firstSegmentAtEof = true;
@@ -223,7 +229,7 @@ function latestTurnContext(fd: number, size: number): Record<string, unknown> | 
         throw new Error("Codex rollout JSONL record exceeds the bounded record size");
       }
       const item = parseJsonLine(line);
-      if (item.type === "turn_context") return record(item.payload);
+      if (item.type === type && matches(record(item.payload))) return record(item.payload);
     }
     carry = Buffer.from(data.subarray(0, lineEnd));
     if (carry.length > MAX_ROLLOUT_JSON_LINE_BYTES) {
@@ -232,7 +238,33 @@ function latestTurnContext(fd: number, size: number): Record<string, unknown> | 
   }
   if (carry.length === 0) return undefined;
   const item = parseJsonLine(carry);
-  return item.type === "turn_context" ? record(item.payload) : undefined;
+  return item.type === type && matches(record(item.payload)) ? record(item.payload) : undefined;
+}
+
+// Adapted from miuuyy/codex-chatgpt-web 8203fb7eec80 (MIT), Codex rust-v0.166.0
+// world_state/environment.rs: partial records are merge patches. A full record or
+// null environment clears earlier filesystem evidence; unrelated deltas do not.
+function currentFilesystem(fd: number, size: number): string | undefined {
+  const latest = latestRolloutPayload(fd, size, "world_state", payload => {
+    const environments = record(payload?.state)?.environments;
+    return payload?.full === true || environments === null
+      || (record(environments) !== undefined && "filesystem" in record(environments)!);
+  });
+  const filesystem = record(record(latest?.state)?.environments)?.filesystem;
+  return typeof filesystem === "string" ? filesystem.replace(/>\s+</g, "><").trim() : undefined;
+}
+
+function verifyCompactedEnvironmentItems(fd: number, size: number, items: Record<string, unknown>[]): void {
+  const compacted = latestRolloutPayload(fd, size, "compacted");
+  const history = Array.isArray(compacted?.replacement_history) ? compacted.replacement_history : [];
+  let previousIndex = -1;
+  for (const item of items) {
+    const matches = history.flatMap((value, index) => record(value)?.id === item.id ? [{ value, index }] : []);
+    if (matches.length !== 1 || matches[0]!.index <= previousIndex || !isDeepStrictEqual(matches[0]!.value, item)) {
+      throw new Error("Environment message or checkpoint differs from the latest native compaction");
+    }
+    previousIndex = matches[0]!.index;
+  }
 }
 
 function verifyHistoricalEnvironmentMessages(
@@ -413,8 +445,9 @@ function exactManagedWorkspaceWriteProfile(
   const uniqueExpectedWritableRoots = [...new Map(expectedWritableRoots.map(path => (
     [pathIdentity(path), path] as const
   ))).values()];
-  if (uniqueExpectedWritableRoots.length !== expectedWritableRoots.length
-    || uniqueExpectedWritableRoots.some(path => !roots.some(root => contains(root, path)))) return undefined;
+  // Native policy composition can repeat cwd in both declarations and grants (A09).
+  // Compare exact path sets; duplication adds no authority, extra writes still fail below.
+  if (uniqueExpectedWritableRoots.some(path => !roots.some(root => contains(root, path)))) return undefined;
 
   let rootRead = 0;
   let projectRootsWrite = 0;
@@ -475,7 +508,6 @@ function exactManagedWorkspaceWriteProfile(
   const uniqueDirectWrites = [...new Map(directWrites.map(path => (
     [pathIdentity(path), path] as const
   ))).values()];
-  if (uniqueDirectWrites.length !== directWrites.length) return undefined;
   const expectedIdentities = new Set(uniqueExpectedWritableRoots.map(pathIdentity));
   if (uniqueDirectWrites.some(path => !expectedIdentities.has(pathIdentity(path)))) return undefined;
   if (projectRootsWrite === 0 && uniqueDirectWrites.length !== uniqueExpectedWritableRoots.length) return undefined;
@@ -500,6 +532,7 @@ function environmentFromTurnContext(
   payload: Record<string, unknown>,
   expectedTurnId: string,
   tools: readonly CodexTool[] | undefined,
+  runtimeWorkspaceRoots?: string[],
 ): ChatGptTurnEnvironment {
   if (payload.turn_id !== expectedTurnId) {
     throw new Error("Latest Codex rollout turn context does not belong to the requested turn");
@@ -509,15 +542,15 @@ function environmentFromTurnContext(
   }
   const cwd = resolve(payload.cwd);
   const declaredRoots = payload.workspace_roots === undefined
-    ? []
+    ? runtimeWorkspaceRoots ?? []
     : absolutePaths(payload.workspace_roots, "workspace_roots");
   const roots = declaredRoots.length > 0 ? declaredRoots : [cwd];
-  if (!roots.some(root => contains(root, cwd))) {
-    throw new Error("Codex rollout cwd is outside its workspace roots");
-  }
-
   const permissionProfile = record(payload.permission_profile);
   const sandbox = record(payload.sandbox_policy);
+  if (!roots.some(root => contains(root, cwd))
+    && !(permissionProfile?.type === "disabled" && sandbox?.type === "danger-full-access")) {
+    throw new Error("Codex rollout cwd is outside its workspace roots");
+  }
   if (!permissionProfile || !sandbox) {
     throw new Error("Codex rollout is missing its authoritative permission profile");
   }
@@ -580,6 +613,55 @@ function environmentFromTurnContext(
   throw new Error("Codex rollout permission profile cannot be represented safely by the Web bridge");
 }
 
+/**
+ * Codex's model-visible projection, after environmentFromTurnContext validates execution policy.
+ * See codex-rs/core/src/context/environment_context.rs (rust-v0.154.0): expand project roots,
+ * deduplicate full entries, omit missing_path_behavior, and mark deny entries non-escalatable.
+ * Comparing the whole projection keeps calendar updates from introducing different permissions.
+ */
+function renderFilesystemProfile(value: unknown, roots: string[]): string | undefined {
+  const profile = record(value);
+  if (profile?.type === "disabled") {
+    return '<permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile>';
+  }
+  const fs = record(profile?.file_system);
+  if (profile?.type !== "managed" || fs?.type !== "restricted" || !Array.isArray(fs.entries)) return undefined;
+  const entries: Record<string, unknown>[] = [];
+  for (const raw of fs.entries) {
+    const entry = record(raw);
+    const path = record(entry?.path);
+    if (!entry || !path) return undefined;
+    const special = path.type === "special" ? record(path.value) : undefined;
+    const expanded = special?.kind === "project_roots"
+      ? roots.map(root => ({ ...entry, path: { type: "path", path: typeof special.subpath === "string" ? join(root, special.subpath) : root } }))
+      : [entry];
+    for (const candidate of expanded) {
+      if (!entries.some(prior => isDeepStrictEqual(prior, candidate))) entries.push(candidate);
+    }
+  }
+  const xml = (text: string): string => text.replace(/[&<>"']/g, char => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;",
+  })[char]!);
+  const rendered: string[] = [];
+  for (const entry of entries) {
+    const path = record(entry.path)!;
+    let tag: string;
+    let text: unknown;
+    if (path.type === "path") { tag = "path"; text = path.path; }
+    else if (path.type === "glob_pattern") { tag = "glob"; text = path.pattern; }
+    else if (path.type === "special") {
+      tag = "special";
+      const special = record(path.value);
+      if (!special || !["root", "minimal", "tmpdir", "slash_tmp"].includes(String(special.kind))) return undefined;
+      text = `:${special.kind}`;
+    } else return undefined;
+    if (typeof text !== "string") return undefined;
+    rendered.push(`<entry access="${entry.access}"${entry.access === "deny" ? ' escalatable="false"' : ""}><${tag}>${xml(text)}</${tag}></entry>`);
+  }
+  const depth = fs.glob_scan_max_depth === undefined ? "" : ` glob_scan_max_depth="${fs.glob_scan_max_depth}"`;
+  return `<permission_profile type="managed"><file_system type="restricted"${depth}>${rendered.join("")}</file_system></permission_profile>`;
+}
+
 function validateMetadataConsistency(
   lineage: RolloutIdentity,
   environment: ChatGptTurnEnvironment,
@@ -603,6 +685,26 @@ function validateMetadataConsistency(
   }
 }
 
+/** Resolve only an already registered child for terminal observation, never environment grants. */
+export function resolveCodexSubagentLifecyclePath(options: {
+  codexHome: string;
+  lineage: ChatGptThreadSpawnLineage;
+}): string | undefined {
+  const { codexHome, lineage } = options;
+  if (!CODEX_ID.test(lineage.threadId) || !CODEX_ID.test(lineage.parentThreadId)) return undefined;
+  // A closed edge cannot grant execution authority, but its canonical transcript can prove that
+  // an already-owned child ended. Environment recovery above/below still requires an open edge.
+  const indexed = indexedRollout(configuredSqliteHome(codexHome), lineage, true);
+  const candidates = indexed.kind === "found" ? [indexed.path] : scanCanonicalRollouts(codexHome, lineage.threadId);
+  if (candidates.length === 0) return undefined;
+  if (candidates.length !== 1) throw new Error("Native lifecycle has multiple canonical child rollouts");
+  const file = validateRolloutPath(codexHome, candidates[0]!, lineage.threadId);
+  const fd = openSync(file, "r");
+  try { validateSessionMeta(firstRolloutRecord(fd, fstatSync(fd).size), lineage); }
+  finally { closeSync(fd); }
+  return file;
+}
+
 export function resolveCurrentCodexRolloutEnvironment(options: {
   codexHome: string;
   sqliteHome?: string;
@@ -611,6 +713,9 @@ export function resolveCurrentCodexRolloutEnvironment(options: {
   compactionSourceTurnId?: string;
   tools?: readonly CodexTool[];
   historicalEnvironmentMessages?: ChatGptUnattributedEnvironmentMessage[];
+  compactedEnvironmentItems?: Record<string, unknown>[];
+  calendarEnvironmentDelta?: { workspaceRoots: string[][]; filesystemProfiles: string[] };
+  currentClaim?: ChatGptEnvironmentClaim;
 }): ChatGptTurnEnvironment | undefined {
   const { codexHome, lineage, turnId, tools, compactionSourceTurnId } = options;
   const nativeThreadId = CODEX_ID.test(lineage.threadId);
@@ -637,8 +742,11 @@ export function resolveCurrentCodexRolloutEnvironment(options: {
     try {
       const size = fstatSync(fd).size;
       if (!Number.isSafeInteger(size) || size <= 0) throw new Error("Codex rollout is empty");
-      validateSessionMeta(firstRolloutRecord(fd, size), lineage);
-      const latest = latestTurnContext(fd, size);
+      const session = firstRolloutRecord(fd, size);
+      validateSessionMeta(session, lineage);
+      const runtimeRoots = record(session.payload)?.runtime_workspace_roots;
+      const runtimeWorkspaceRoots = runtimeRoots === undefined ? undefined : absolutePaths(runtimeRoots, "runtime_workspace_roots");
+      const latest = latestRolloutPayload(fd, size, "turn_context");
       if (!latest) throw new Error("Codex rollout has no complete turn context");
       if (latest.turn_id !== turnId && (compactionSourceTurnId === undefined || latest.turn_id !== compactionSourceTurnId)) {
         if (indexed.kind === "found") {
@@ -646,10 +754,33 @@ export function resolveCurrentCodexRolloutEnvironment(options: {
         }
         continue;
       }
-      const environment = environmentFromTurnContext(latest, latest.turn_id as string, tools);
+      let environment = environmentFromTurnContext(latest, latest.turn_id as string, tools, runtimeWorkspaceRoots);
+      const claim = options.currentClaim;
+      // Full Access workspace lists are context, not execution grants. Authenticate changed
+      // lists using the current native filesystem rather than the session's initial roots.
+      // Never borrow this exception for restricted policies, cwd changes or another turn.
+      if (environment.sandboxPolicy.type === "dangerFullAccess"
+        && claim?.environment.sandboxPolicy.type === "dangerFullAccess"
+        && pathIdentity(claim.environment.cwd) === pathIdentity(environment.cwd)
+        && claim.filesystemXml !== undefined
+        && claim.filesystemXml.replace(/>\s+</g, "><").trim() === currentFilesystem(fd, size)) {
+        environment = { ...environment, roots: claim.environment.roots, writableRoots: claim.environment.roots };
+      }
       validateMetadataConsistency(lineage, environment);
       if (options.historicalEnvironmentMessages) {
         verifyHistoricalEnvironmentMessages(fd, size, turnId, options.historicalEnvironmentMessages);
+      }
+      if (options.compactedEnvironmentItems) {
+        verifyCompactedEnvironmentItems(fd, size, options.compactedEnvironmentItems);
+      }
+      if (options.calendarEnvironmentDelta) {
+        const nativeRoots = new Set(environment.roots.map(pathIdentity));
+        const profile = renderFilesystemProfile(latest.permission_profile, environment.roots);
+        if (options.calendarEnvironmentDelta.filesystemProfiles.some(value => value !== profile)
+          || options.calendarEnvironmentDelta.workspaceRoots.some(roots => roots.length !== nativeRoots.size
+            || roots.some(root => !nativeRoots.has(pathIdentity(root))))) {
+          throw new Error("Calendar environment delta conflicts with its current Codex rollout");
+        }
       }
       matching.push(environment);
     } finally {

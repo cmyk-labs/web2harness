@@ -16,24 +16,24 @@ const deliveryScope = new AsyncLocalStorage<NativeQueueDelivery>();
 /** Capture the actual queue admission (including context resync), never infer its owner by ID.
  * Credentials stay in this runtime object and are never serialized into events or receipts. */
 export class NativeQueueDelivery {
-  private binding?: { target: RequestQueueTarget; ticket: QueueTicket; attemptId: string };
-  private sequence = 0;
+  private binding?: { target: RequestQueueTarget; ticket: QueueTicket; attemptId: string; sequence: number };
   run<T>(execute: () => T): T { return deliveryScope.run(this, execute); }
   bind(target: RequestQueueTarget, ticket: QueueTicket, attemptId: string): void {
-    this.binding = { target, ticket, attemptId };
-    this.sequence = 0;
+    // A resync may bind a new admission while the old metadata write is in flight.
+    this.binding = { target, ticket: { ...ticket }, attemptId, sequence: 0 };
   }
   context(): { queueId?: string; attemptId?: string } {
     return this.binding ? { queueId: this.binding.ticket.id, attemptId: this.binding.attemptId } : {};
   }
   async report(deliveryState: NativeDeliveryState): Promise<void> {
     if (!this.binding) return;
-    const { target, ticket, attemptId } = this.binding;
+    const binding = this.binding;
+    const { target, ticket, attemptId } = binding;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let timedOut = false;
     try {
       await Promise.race([
-        queueRequest(target, "native-delivery", { ...ticket, delivery: { deliveryState, sequence: ++this.sequence } }),
+        queueRequest(target, "native-delivery", { ...ticket, delivery: { deliveryState, sequence: ++binding.sequence } }),
         // Includes an in-process host blocked on persistence, not just HTTP fetch timeouts.
         new Promise<never>((_resolve, reject) => { timer = setTimeout(() => {
           timedOut = true; reject(new Error("Delivery metadata timeout"));
@@ -70,9 +70,22 @@ export async function queueRequest<T>(descriptorPath: RequestQueueTarget, action
     await delay(100, undefined, { signal: options.signal });
     response = await fetch(endpoint, options);
   }
-  const result = await response.json() as { error?: string; code?: string };
-  if (!response.ok) throw new ChatGptWebAdapterError(result.error ?? "Request queue unavailable", {
-    status: 503, errorType: "server_error", code: result.code ?? "queue_unavailable", retryable: false,
+  const invalidResponse = () => new ChatGptWebAdapterError("Invalid request queue response", {
+    status: 503, errorType: "server_error", code: "queue_response_invalid", retryable: false,
+  });
+  let result: unknown;
+  try { result = await response.json(); }
+  catch (error) {
+    if (options.signal.aborted) throw options.signal.reason;
+    if (error instanceof SyntaxError) throw invalidResponse();
+    throw error;
+  }
+  // A proxy/error page may return JSON null or a primitive. It is neither a queue receipt
+  // nor evidence of a dropped socket, and must not authorize success or another request.
+  if (!result || typeof result !== "object" || Array.isArray(result)) throw invalidResponse();
+  const payload = result as Record<string, unknown>;
+  if (!response.ok) throw new ChatGptWebAdapterError(typeof payload.error === "string" ? payload.error : "Request queue unavailable", {
+    status: 503, errorType: "server_error", code: typeof payload.code === "string" ? payload.code : "queue_unavailable", retryable: false,
   });
   return result as T;
 }

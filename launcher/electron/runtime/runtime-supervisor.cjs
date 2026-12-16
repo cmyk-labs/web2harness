@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { createInterface } = require("node:readline");
+const { collectRuntimeLines: collectLines } = require("./runtime-output.cjs");
 const { createOperationStageWatchdog } = require("../../shared/operation-stages.cjs");
 const { writePrivateFileAtomic } = require("../common/atomic-file.cjs");
 const { redactText } = require("../logging.cjs");
@@ -23,7 +24,6 @@ const {
 
 const RESTART_WINDOW_MS = 60_000;
 const MAX_RESTARTS_PER_WINDOW = 5;
-const MAX_RUNTIME_LOG_LINE_CHARS = 64 * 1024;
 const MAX_CONTROL_OUTPUT_BYTES = 1024 * 1024;
 const DRAIN_IDLE_TIMEOUT_MS = 15_000;
 const DRAIN_POLL_INTERVAL_MS = 100;
@@ -35,29 +35,6 @@ const BOOT_TIME_CLOCK_TOLERANCE_MS = 5_000;
 const CURRENT_BOOT_STARTED_AT_MS = Date.now() - (os.uptime() * 1_000);
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
-
-function collectLines(stream, onLine, onError) {
-  let buffered = "";
-  stream.on("data", (chunk) => {
-    buffered += chunk.toString("utf8");
-    for (;;) {
-      const newline = buffered.indexOf("\n");
-      if (newline < 0) break;
-      const line = buffered.slice(0, newline).trimEnd();
-      buffered = buffered.slice(newline + 1);
-      if (line) onLine(line);
-    }
-    if (buffered.length > MAX_RUNTIME_LOG_LINE_CHARS) {
-      onLine(`${buffered.slice(0, MAX_RUNTIME_LOG_LINE_CHARS)}…[truncated]`);
-      buffered = "";
-    }
-  });
-  stream.on("end", () => {
-    const line = buffered.trim();
-    if (line) onLine(line);
-  });
-  stream.on("error", (error) => onError?.(error));
-}
 
 function loopbackHealthBaseURL(value) {
   if (typeof value !== "string" || !value.trim()) return null;
@@ -82,6 +59,14 @@ function errorMessage(error) {
 
 function appendFailure(primary, label, failure) {
   return `${primary}; ${label}: ${errorMessage(failure)}`;
+}
+
+// Only a PID-verified terminal record can grant this process-exit evidence.
+class DaemonShutdownCleanupError extends Error {
+  constructor(pid) {
+    super("Daemon shutdown cleanup failed");
+    this.pid = pid;
+  }
 }
 
 function absolutePath(value, platform = process.platform) {
@@ -380,6 +365,7 @@ class RuntimeSupervisor {
     this.tunnelHealthBaseUrl = null;
     this.recoveryTasks = new Set();
     this.expectedExits = new WeakSet();
+    this.completedDaemonShutdowns = new WeakSet();
     this.restartableChildren = new WeakSet();
     this.lastChildFailure = { daemon: null, tunnel: null };
     this.lastChildOutput = { daemon: null, tunnel: null };
@@ -1146,6 +1132,9 @@ class RuntimeSupervisor {
   async startDaemon(config) {
     if (this.daemon) {
       const child = this.daemon;
+      if (this.completedDaemonShutdowns.has(child)) {
+        throw new Error("daemon shutdown is irreversible and cannot be resumed before owned process exit");
+      }
       const identity = Number.isInteger(child.pid)
         && await this.proxyHealth(config, 2_000, child.pid);
       if (identity && !await this.proxyHealth(config, 2_000, child.pid, true)) {
@@ -1384,7 +1373,7 @@ class RuntimeSupervisor {
           drained = await this.acquireDrain(config);
           await this.shutdownDaemon(config);
         } catch (error) {
-          if (drained) {
+          if (drained && !this.completedDaemonShutdowns.has(child)) {
             try {
               await this.control(config, "resume");
             } catch (resumeError) {
@@ -1404,20 +1393,28 @@ class RuntimeSupervisor {
 
   async restoreDrainedDaemon(config) {
     const child = this.daemon;
+    if (child && this.completedDaemonShutdowns.has(child)
+      && child.exitCode === null && child.signalCode === null) {
+      throw new Error("daemon shutdown is irreversible and cannot be resumed before owned process exit");
+    }
     const childAlive = child
       && child.exitCode === null
       && child.signalCode === null
       && processRunning(child.pid);
     if (childAlive) {
-      if (!Number.isInteger(child.pid) || !await this.proxyHealth(config, 2_000, child.pid)) {
+      if (Number.isInteger(child.pid) && await this.proxyHealth(config, 2_000, child.pid)) {
+        const resumed = await this.control(config, "resume");
+        if (resumed.status !== "ok" || resumed.accepting_turns !== true) {
+          throw new Error("drained daemon did not acknowledge resume");
+        }
+        await this.waitForProxy(config);
+        return { status: "resumed", pid: child.pid };
+      }
+      // An exit can overtake the health probe. Only a daemon that outlives it is a fault.
+      await this.waitForChildExit("daemon", child, 2_000).catch(() => {});
+      if (child.exitCode === null && child.signalCode === null && processRunning(child.pid)) {
         throw new Error("drained daemon is still alive but no longer provides matching health evidence");
       }
-      const resumed = await this.control(config, "resume");
-      if (resumed.status !== "ok" || resumed.accepting_turns !== true) {
-        throw new Error("drained daemon did not acknowledge resume");
-      }
-      await this.waitForProxy(config);
-      return { status: "resumed", pid: child.pid };
     }
     this.daemon = null;
     await this.waitForPortRelease(config);
@@ -1487,7 +1484,8 @@ class RuntimeSupervisor {
           if (message.type === "accepted" && message.pid === expectedPid && !accepted) accepted = true;
           else if (accepted && message.type === "stage") watchdog.accept(message);
           else if (accepted && message.type === "result" && message.pid === expectedPid) {
-            if (message.status !== "ok") throw new Error("Daemon shutdown cleanup failed");
+            if (message.status === "failed") throw new DaemonShutdownCleanupError(expectedPid);
+            if (message.status !== "ok") throw new Error("Daemon shutdown result status is invalid");
             return { status: "ok" };
           } else throw new Error("Daemon shutdown progress ownership is invalid");
         }
@@ -1591,12 +1589,31 @@ class RuntimeSupervisor {
       this.daemon = null;
       return;
     }
-    const result = await this.control(config, "shutdown", { expectedPid: child.pid });
-    if (result.status !== "ok") throw new Error("daemon did not acknowledge graceful shutdown");
-    // Cleanup is complete. This is only the final process-exit stage.
-    await this.waitForChildExit("daemon", child, timeoutMs ?? 30_000);
-    await this.waitForPortRelease(config);
-    this.daemon = null;
+    let failure;
+    try {
+      const result = await this.control(config, "shutdown", { expectedPid: child.pid });
+      if (result.status !== "ok") throw new Error("daemon did not acknowledge graceful shutdown");
+    } catch (error) {
+      if (!(error instanceof DaemonShutdownCleanupError) || error.pid !== child.pid) throw error;
+      failure = error;
+    }
+    // A failed terminal result also commits the daemon to exit. Keep ownership and
+    // forbid resume even if that exit times out or health remains briefly available.
+    this.completedDaemonShutdowns.add(child);
+    this.expectedExits.add(child);
+    try {
+      await this.waitForChildExit("daemon", child, timeoutMs ?? 30_000);
+      if ((child.exitCode !== null && child.exitCode !== 0) || child.signalCode !== null) {
+        const exitError = new Error(`daemon exited (${child.signalCode || child.exitCode})`);
+        failure = failure ? new Error(`${errorMessage(failure)}; ${exitError.message}`, { cause: failure }) : exitError;
+      }
+      await this.waitForPortRelease(config);
+    } catch (error) {
+      if (failure) throw new Error(appendFailure(errorMessage(failure), "daemon shutdown completion failed", error), { cause: failure });
+      throw error;
+    }
+    if (this.daemon === child) this.daemon = null;
+    if (failure) throw failure;
   }
 
   async stopTunnelGracefully(config, timeoutMs = 10_000) {
@@ -2113,7 +2130,7 @@ class RuntimeSupervisor {
         }
       }
       this.tryWriteState(restoredReady ? "ready" : "failed", message);
-      throw new Error(message);
+      throw new Error(message, { cause: error });
     } finally {
       this.stopping = false;
     }

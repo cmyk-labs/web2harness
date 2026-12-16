@@ -102,28 +102,40 @@ async function* sseData(reader: ReadableStreamDefaultReader<Uint8Array>, maxByte
     try { return decoder.decode(bytes, { stream }); }
     catch (error) { throw new WebSocketTransportFailure("sse_invalid_utf8", error); }
   }
-  let line = "", parts: string[] = [], eventBytes = 0, skipLf = false;
+  let line: string[] = [], lineBytes = 0, parts: string[] = [], eventBytes = 0, skipLf = false;
+  const appendLine = (fragment: string) => {
+    if (!fragment) return;
+    lineBytes += Buffer.byteLength(fragment);
+    if (lineBytes + eventBytes > maxBytes) throw new WebSocketTransportFailure("sse_event_too_large");
+    line.push(fragment);
+  };
   function* lines(text: string): Generator<string> {
     stage("sse_frame");
-    for (const char of text) {
-      if (skipLf) { skipLf = false; if (char === "\n") continue; }
-      if (char !== "\r" && char !== "\n") {
-        line += char;
-        if (line.length + eventBytes > maxBytes) throw new WebSocketTransportFailure("sse_event_too_large");
-        continue;
-      }
-      skipLf = char === "\r";
-      eventBytes += Buffer.byteLength(line) + 1;
+    let start = 0;
+    if (skipLf && text.length) { skipLf = false; if (text[0] === "\n") start = 1; }
+    const endings = /[\r\n]/g;
+    endings.lastIndex = start;
+    for (let match = endings.exec(text); match; match = endings.exec(text)) {
+      appendLine(text.slice(start, match.index));
+      const currentLine = line.join("");
+      eventBytes += lineBytes + 1;
+      line = []; lineBytes = 0;
       if (eventBytes > maxBytes) throw new WebSocketTransportFailure("sse_event_too_large");
-      if (!line) {
+      if (!currentLine) {
         const data = parts.length ? parts.join("\n") : undefined;
         parts = []; eventBytes = 0;
         if (data !== undefined) yield data;
         stage("sse_frame");
-      } else if (line === "data") parts.push("");
-      else if (line.startsWith("data:")) parts.push(line.slice(line[5] === " " ? 6 : 5));
-      line = "";
+      } else if (currentLine === "data") parts.push("");
+      else if (currentLine.startsWith("data:")) parts.push(currentLine.slice(currentLine[5] === " " ? 6 : 5));
+      start = match.index + 1;
+      if (match[0] === "\r") {
+        if (text[start] === "\n") start++;
+        else if (start === text.length) skipLf = true;
+      }
+      endings.lastIndex = start;
     }
+    appendLine(text.slice(start));
   }
   for (;;) {
     stage("sse_read");
@@ -136,7 +148,8 @@ async function* sseData(reader: ReadableStreamDefaultReader<Uint8Array>, maxByte
   }
   yield* lines(decode());
   stage("sse_frame");
-  if (parts.length || line === "data" || line.startsWith("data:")) throw new WebSocketTransportFailure("sse_unterminated_event");
+  const pending = line.join("");
+  if (parts.length || pending === "data" || pending.startsWith("data:")) throw new WebSocketTransportFailure("sse_unterminated_event");
 }
 
 async function readHttpError(response: Response, active: ActiveResponse, maxBytes: number): Promise<JsonObject> {
@@ -212,7 +225,24 @@ export function createResponsesWebSocketAdapter(options: ResponsesWebSocketOptio
     if (!active.reader) return;
     if (!active.cancellation) {
       const connection = owner(ws);
-      const task = active.reader.cancel(reason).catch(error => { if (ws.data.closed) connection.failures.push(error); })
+      // cancel() on an already errored stream rejects with its stored error without
+      // running the underlying cancel hook. reader.closed distinguishes that echo
+      // from a real cancel-hook failure (where the reader has already closed).
+      // Observe before cancel and before releaseLock can replace closed's result.
+      const closed = active.reader.closed.then(
+        () => ({ state: "closed" as const }),
+        error => ({ state: "errored" as const, error }),
+      );
+      const task = active.reader.cancel(reason).catch(async error => {
+        const result = await closed;
+        if (result.state === "errored" && Object.is(result.error, error)) {
+          diagnosticEvent("info", "http.websocket_cancel_observed_stream_error", {
+            ...active.context, websocketConnectionId: correlation(ws).id,
+          });
+          return;
+        }
+        if (ws.data.closed) connection.failures.push(error);
+      })
         .finally(() => connection.tasks.delete(task));
       connection.tasks.add(task);
       active.cancellation = task;
@@ -398,7 +428,11 @@ export function createResponsesWebSocketAdapter(options: ResponsesWebSocketOptio
         const response = await diagnosticContext.run(context, () => options.dispatch(dispatchedRequest, job.prepareOnly ? { prepareOnly: true } : undefined));
         if (response.status >= 100 && response.status <= 599) httpStatus = response.status;
         if (active.controller.signal.aborted) {
-          await response.body?.cancel().catch(error => { owner(ws).failures.push(error); });
+          if (response.body) {
+            try { active.reader = response.body.getReader(); }
+            catch (error) { owner(ws).failures.push(error); return; }
+            await cancelReader(ws, active, active.controller.signal.reason);
+          }
           return;
         }
         stage = "response_headers";

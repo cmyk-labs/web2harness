@@ -2,6 +2,7 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
+const { renameAtomicFileAsync } = require("../common/atomic-file.cjs");
 const { RequestScheduler, canIsolateNativeSend, sharedQueueFailure } = require("../../shared/request-scheduler.cjs");
 const { diagnosticReference } = require("../../shared/diagnostic-event.cjs");
 const TERMINAL = new Set(["succeeded", "failed", "cancelled", "timed-out"]);
@@ -104,11 +105,18 @@ class RequestQueue {
       records: [...this.core.jobs.values()].map(job => this.core.view(job)) });
     this.dirty = false;
     const temporary = `${this.file}.${randomUUID()}.tmp`;
+    let created = false;
     try {
       const handle = await fs.open(temporary, "wx", 0o600);
+      created = true;
       try { await handle.writeFile(text); await handle.sync(); } finally { await handle.close(); }
-      await fs.rename(temporary, this.file);
-    } catch (error) { this.dirty = true; this.core.pause("browser_unavailable"); throw error; }
+      await renameAtomicFileAsync(temporary, this.file);
+    } catch (error) {
+      this.dirty = true;
+      this.core.pause("browser_unavailable");
+      if (created) await fs.unlink(temporary).catch(() => {});
+      throw error;
+    }
   }
 
   request(action, input) { return this.serial(async () => {

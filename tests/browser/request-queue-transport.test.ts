@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { queueRequest } from "../../src/browser/request-queue-client";
+import { runInIsolatedNetworkProcess } from "../fixtures/isolated-network-process";
 import { LAUNCHER_BROWSER_HOST_KIND, LAUNCHER_BROWSER_IDLE_URL } from "../../src/browser/launcher-client";
 
 async function fixture(run: (descriptor: string, requests: Array<{ path: string; body: string }>, setFailure: (kind: string) => void) => Promise<void>) {
@@ -15,7 +16,9 @@ async function fixture(run: (descriptor: string, requests: Array<{ path: string;
     requests.push({ path: request.url!, body: Buffer.concat(chunks).toString("utf8") });
     if (failure === "reset-always" || failure === "reset-once" && requests.length === 1) { request.socket.destroy(); return; }
     if (failure === "denied") { response.writeHead(403); response.end(JSON.stringify({ error: "Wrong owner", code: "queue_lease_invalid" })); return; }
-    if (failure === "invalid-json") { response.writeHead(200); response.end("incomplete{"); return; }
+    if (failure === "invalid-json") { response.writeHead(200); response.end("PRIVATE_BODY incomplete{"); return; }
+    const malformed: Record<string, unknown> = { null: null, array: [], string: "PRIVATE_BODY", number: 7, "null-error": null };
+    if (Object.hasOwn(malformed, failure)) { response.writeHead(failure === "null-error" ? 500 : 200); response.end(JSON.stringify(malformed[failure])); return; }
     response.writeHead(200); response.end(JSON.stringify({ record: { state: "running" } }));
   });
   await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
@@ -35,6 +38,7 @@ async function fixture(run: (descriptor: string, requests: Array<{ path: string;
 }
 
 test("a reset queue poll retries the same owner once without exposing its ticket", async () => {
+  if (await runInIsolatedNetworkProcess(import.meta.path, "a reset queue poll retries the same owner once without exposing its ticket")) return;
   const logs: string[] = [], log = spyOn(console, "error").mockImplementation(line => { logs.push(String(line)); });
   try { await fixture(async (descriptor, requests) => {
     const ticket = { id: "owned-job", secret: "PRIVATE_TICKET" };
@@ -46,6 +50,7 @@ test("a reset queue poll retries the same owner once without exposing its ticket
 });
 
 test.each(["send-begin", "send-end", "enqueue", "settle"])("an ambiguous %s transport failure is never replayed", async action => {
+  if (await runInIsolatedNetworkProcess(import.meta.path, `an ambiguous ${action} transport failure is never replayed`)) return;
   await fixture(async (descriptor, requests) => {
     await expect(queueRequest(descriptor, action, { id: "owned-job", secret: "PRIVATE_TICKET" })).rejects.toBeDefined();
     expect(requests).toHaveLength(1);
@@ -53,11 +58,25 @@ test.each(["send-begin", "send-end", "enqueue", "settle"])("an ambiguous %s tran
 });
 
 test.each(["reset-always", "denied", "invalid-json"])("queue poll %s remains a failure with a bounded retry budget", async kind => {
+  if (await runInIsolatedNetworkProcess(import.meta.path, `queue poll ${kind} remains a failure with a bounded retry budget`)) return;
   await fixture(async (descriptor, requests, setFailure) => {
     setFailure(kind);
     const attempt = queueRequest(descriptor, "poll", { id: "owned-job", secret: "PRIVATE_TICKET" });
     if (kind === "denied") await expect(attempt).rejects.toMatchObject({ code: "queue_lease_invalid", retryable: false });
+    else if (kind === "invalid-json") await expect(attempt).rejects.toMatchObject({ code: "queue_response_invalid", retryable: false });
     else await expect(attempt).rejects.toBeDefined();
     expect(requests).toHaveLength(kind === "reset-always" ? 2 : 1);
+  });
+});
+
+test.each(["null", "array", "string", "number", "null-error"])("malformed %s queue response is a typed failure, not success or a transport retry", async kind => {
+  if (await runInIsolatedNetworkProcess(import.meta.path, `malformed ${kind} queue response is a typed failure, not success or a transport retry`)) return;
+  await fixture(async (descriptor, requests, setFailure) => {
+    setFailure(kind);
+    const error = await queueRequest(descriptor, "poll", { id: "owned-job", secret: "PRIVATE_TICKET" }).catch(error => error);
+    if (!(error instanceof Error)) throw new Error("Malformed queue response was incorrectly accepted");
+    expect(error).toMatchObject({ code: "queue_response_invalid", retryable: false, message: "Invalid request queue response" });
+    expect(requests).toHaveLength(1);
+    expect(error.message).not.toContain("PRIVATE");
   });
 });

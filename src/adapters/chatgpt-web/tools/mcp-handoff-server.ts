@@ -176,7 +176,7 @@ export function createHandoffMcpServer(options: { brokerSocketPath: string; cont
   server.registerTool("codex_finish_turn", {
     title: "Submit a reply without tool calls", annotations,
     description: "Return this round's answer without a tool batch. Required for Zero Risk because the launcher does not read the page; optional in Automatic, where an ordinary completed reply is accepted. Do not call after submitting tools. A child ID or running command is not its result: use the declared wait/result tools when the task requires them. No pending tool batch may remain.",
-    inputSchema: { ...tokenSchema, final_answer: z.string().min(1).max(5_000_000) },
+    inputSchema: { ...tokenSchema, final_answer: z.string().min(1) },
   }, async (input, extra) => claimed(input, extra.signal, async (claim, activityId) => result({
     ...await callTurnBroker<Record<string, unknown>>(brokerSocketPath, {
       method: "handoff_finish", bindingId: claim.bindingId, protocol, activityId, finalAnswer: input.final_answer,

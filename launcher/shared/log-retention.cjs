@@ -30,24 +30,49 @@ function managedLogFiles(file) {
   const stem = name.slice(0, -path.extname(name).length);
   try {
     return fs.readdirSync(directory).filter(candidate => candidate === name
-      || (candidate.startsWith(stem + ".") && ARCHIVE.test(candidate))).map(candidate => path.join(directory, candidate));
+      || (name === "launcher.jsonl" && candidate === "launcher.jsonl.1")
+      || (candidate.startsWith(stem + ".") && ARCHIVE.test(candidate)))
+      .map(candidate => path.join(directory, candidate)).filter(candidate => {
+        try { return Boolean(plain(candidate)); } catch { return false; }
+      });
   } catch (error) { if (error.code === "ENOENT") return []; throw error; }
 }
 function pruneLogDirectory(directory, now = Date.now()) {
-  if (!fs.existsSync(directory)) return;
-  const entries = fs.readdirSync(directory).filter(name => ACTIVE.includes(name) || name === "launcher.jsonl.1" || ARCHIVE.test(name));
+  const result = { retainedBytes: 0, removedFiles: 0, skippedFiles: 0, overBudget: false };
+  let entries;
+  try {
+    entries = fs.readdirSync(directory).filter(name => ACTIVE.includes(name) || name === "launcher.jsonl.1" || ARCHIVE.test(name));
+  } catch (error) {
+    if (error.code !== "ENOENT") result.skippedFiles++;
+    return result;
+  }
   let retained = 0;
   const archives = [];
   for (const name of entries) {
-    const file = path.join(directory, name), stat = plain(file);
-    if (!stat) continue;
-    if (ACTIVE.includes(name)) retained += stat.size;
-    else archives.push({ file, size: stat.size, at: stat.mtimeMs });
+    const file = path.join(directory, name);
+    try {
+      const stat = plain(file);
+      if (!stat) continue;
+      if (ACTIVE.includes(name)) retained += stat.size;
+      else archives.push({ file, size: stat.size, at: stat.mtimeMs, ino: stat.ino });
+    } catch { result.skippedFiles++; }
   }
-  for (const archive of archives.sort((a, b) => b.at - a.at)) {
-    if (archive.at < now - RETENTION_DAYS * 86400000 || retained + archive.size > MAX_RETAINED_BYTES) fs.unlinkSync(archive.file);
-    else retained += archive.size;
+  for (const archive of archives.sort((a, b) => b.at - a.at || a.file.localeCompare(b.file))) {
+    if (archive.at < now - RETENTION_DAYS * 86400000 || retained + archive.size > MAX_RETAINED_BYTES) {
+      try {
+        // Another writer/maintenance pass may have replaced or grown it since enumeration.
+        const current = plain(archive.file);
+        if (!current) continue;
+        if (current.ino !== archive.ino || current.size !== archive.size || current.mtimeMs !== archive.at) {
+          retained += current.size; result.skippedFiles++; continue;
+        }
+        fs.unlinkSync(archive.file); result.removedFiles++;
+      } catch { retained += archive.size; result.skippedFiles++; }
+    } else retained += archive.size;
   }
+  result.retainedBytes = retained;
+  result.overBudget = retained > MAX_RETAINED_BYTES;
+  return result;
 }
 function appendBoundedLog(file, text) {
   if (!ACTIVE.includes(path.basename(file))) throw new Error("Unknown managed log");
@@ -57,6 +82,7 @@ function appendBoundedLog(file, text) {
   const line = data.length > 64 * 1024 ? data.subarray(data.length - 64 * 1024) : data;
   if (stat && stat.size + line.length > MAX_LOG_BYTES) fs.renameSync(file, archivePath(file, Date.now()));
   fs.appendFileSync(file, line, { mode: 0o600 });
+  // A retention error must not turn a successfully written fault record into a task failure.
   pruneLogDirectory(path.dirname(file));
 }
 

@@ -139,7 +139,9 @@ test.each([
 ] as const)("completion diagnostics replay %s with the same delivery decision", (_name, metadata, completion, finish, reason) => {
   const source = capture(["v1", input, envelope(message({ status: "finished_successfully", end_turn: true,
     content: { content_type: "text", parts: ["answer"] }, metadata: { parent_id: binding.userMessageId, ...metadata } })), ...tail]);
-  expect(source.result()).toMatchObject(reason ? { state: "rejected", reason } : { state: "complete", text: "answer" });
+  expect(source.result()).toMatchObject(reason === "response_output_limit"
+    ? { state: "incomplete", reason: "max_output_tokens", text: "answer" }
+    : reason ? { state: "rejected", reason } : { state: "complete", text: "answer" });
   expect(source.facts()).toMatchObject({ reason, publicStates: [{ completion, finish }] });
   expect(replayChatGptResponseEvidence(source.takeEvidence()!)).toMatchObject({ state: "replayed", result: source.result(),
     facts: { reason, publicStates: [{ completion, finish }] } });
@@ -160,7 +162,7 @@ test("URL moderation control replays while its opaque link-check payload stays p
 
 test("unknown event failure captures the remaining same-chunk terminal events without storing unknown secrets", () => {
   const source = capture(frames([{ type: "future-protocol", status: "aborted", payload: "SECRET_UNKNOWN", private_header: "SECRET_TOKEN" }]), true, 65536);
-  expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported" });
+  expect(source.result()).toEqual({ state: "rejected", reason: "response_event_unsupported", kind: "unsupported" });
   const artifact = source.takeEvidence()!;
   expect(JSON.stringify(artifact)).not.toContain("SECRET");
   expect(artifact.records.at(-1)).toMatchObject({ kind: "original", shape: "done", data: "[DONE]" });
@@ -219,6 +221,46 @@ test("truncated SSE and malformed UTF-8 preserve a framing gap instead of a succ
     expect(JSON.stringify(artifact)).not.toContain("SECRET");
     expect(replayChatGptResponseEvidence(artifact).state).toBe("unavailable");
   }
+});
+
+test("observation gaps only invalidate diagnostic replay, preserve budgets and keep export once", () => {
+  for (const limits of [false, true, { maxEvents: 4 }, { maxBytes: 1200 }]) {
+    const source = new ChatGptResponseSource(binding, limits);
+    source.push(wire(frames().slice(0, 4)));
+    const before = source.facts();
+    source.markEvidenceObservationGap(); source.markEvidenceObservationGap();
+    expect(source.facts()).toMatchObject({ frames: before.frames, messageCount: before.messageCount, inputBound: before.inputBound });
+    source.push(wire(frames().slice(4))); source.finish();
+    expect(source.result()).toEqual(capture(frames(), false).result());
+    const artifact = source.takeEvidence();
+    if (limits === false) expect(artifact).toBeUndefined();
+    else {
+      expect(artifact?.summary).toMatchObject({ observationGap: true, framingIncomplete: true, replayable: false });
+      expect(replayChatGptResponseEvidence(artifact!)).toEqual({ state: "unavailable", reason: "evidence_incomplete" });
+      if (typeof limits === "object") {
+        expect(artifact!.summary.dropped).toBeGreaterThan(0);
+        expect(artifact!.records.length).toBeLessThanOrEqual(limits.maxEvents ?? 2048);
+        expect(artifact!.summary.retainedBytes).toBeLessThanOrEqual(limits.maxBytes ?? 2 * 1024 * 1024);
+      }
+    }
+    expect(source.takeEvidence()).toBeUndefined();
+  }
+});
+
+test("gap evidence preserves privacy revocation even after the event budget fills", () => {
+  const source = new ChatGptResponseSource(binding, { maxEvents: 4 });
+  source.push(wire(["v1", input, envelope(), delta("REVOKE_BEFORE_GAP")]));
+  source.markEvidenceObservationGap();
+  source.push(wire([{ p: "/message/metadata/is_visually_hidden_from_conversation", o: "replace", v: true },
+    delta("SECRET_AFTER_GAP"), ...tail])); source.finish();
+  const artifact = source.takeEvidence()!;
+  expect(artifact.records).toHaveLength(4);
+  expect(artifact.summary).toMatchObject({ observationGap: true, replayable: false });
+  expect(artifact.summary.dropped).toBeGreaterThan(0);
+  expect(artifact.summary.withheld).toBeGreaterThan(0);
+  expect(JSON.stringify(artifact)).not.toContain("REVOKE_BEFORE_GAP");
+  expect(JSON.stringify(artifact)).not.toContain("SECRET_AFTER_GAP");
+  source.clearEvidence(); expect(source.takeEvidence()).toBeUndefined();
 });
 
 test("fault injection: removal, reordering and false completeness cannot silently repair a replay", () => {

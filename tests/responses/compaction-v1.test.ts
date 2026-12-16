@@ -47,6 +47,23 @@ test("v1 compaction keeps only the newest ten structured images without copying 
   expect(retained.at(-1)?.content.at(-1)).toMatchObject({ detail: "high" });
 });
 
+// Boundary regression adapted from miuuyy/codex-chatgpt-web d8cd542f (MIT).
+test("v1 compaction keeps whole code points at the UTF-16 retention boundary", () => {
+  const message = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+  for (const [older, remaining, expected] of [
+    ["😀", 0, ""], ["😀", 1, ""], ["a😀", 2, "😀"], ["ab😀", 3, "b😀"],
+    ["old😀尾", 2, "尾"], ["old😀尾", 3, "😀尾"], ["a中文", 2, "中文"],
+  ] as const) {
+    const newest = "x".repeat(80_000 - remaining);
+    const output = buildCompactV1Output([message(older), message(newest)], "checkpoint");
+    const retained = output.slice(0, -1).flatMap(item =>
+      (item.content as Array<{ text: string }>).map(block => block.text));
+    expect(retained).toEqual(expected ? [expected, newest] : [newest]);
+    expect(retained.join("").length).toBeLessThanOrEqual(80_000);
+    expect(output.at(-1)?.content).toEqual(message(`${SUMMARY_PREFIX}\ncheckpoint`).content);
+  }
+});
+
 test("v1 compaction drops persisted one-pixel image sentinels", () => {
   const placeholder = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
   const output = buildCompactV1Output(extractCompactUserMessages([{

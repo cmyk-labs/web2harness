@@ -51,7 +51,7 @@ export class ChatGptDeltaCursor<T> {
       this.path = frame.p;
     }
     if (Object.hasOwn(frame, "o")) {
-      if (!["add", "replace", "append", "remove", "patch"].includes(frame.o as string)) throw Error("response_patch_unsupported");
+      if (!["add", "replace", "append", "remove", "patch", "truncate"].includes(frame.o as string)) throw Error("response_patch_unsupported");
       this.operation = frame.o as string;
     }
   }

@@ -1,24 +1,28 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
+import { isWithinRoot } from "./relative-path";
 import { atomicWriteFile } from "../../../config";
 import { getCodexHome } from "../../../codex/integration-shared";
+import { diagnosticEvent } from "../../../diagnostics";
 import type { CodexParsedRequest } from "../../../types";
 import {
   extractChatGptTurnEnvironment,
   extractChatGptCompactionSourceRevision,
-  extractChatGptContinuationEnvironmentClaim,
-  extractChatGptSteeringEnvironmentClaim,
+  extractChatGptContinuationEnvironmentClaimDetails,
+  extractChatGptSteeringEnvironmentClaimDetails,
   extractChatGptTurnIdentity,
   extractChatGptThreadSpawnLineage,
   extractChatGptRootThreadMetadata,
   hasCurrentChatGptEnvironmentContext,
-  hasChatGptCalendarEnvironmentDelta,
+  extractChatGptCalendarEnvironmentDelta,
+  extractChatGptNativeCompactionEnvironment,
   hasRawChatGptEnvironmentContext,
   unattributedChatGptEnvironmentMessages,
   isChatGptCompactionContinuation,
   MissingTrustedCodexEnvironmentError,
   type ChatGptSandboxPolicy,
   type ChatGptTurnEnvironment,
+  type ChatGptEnvironmentClaim,
 } from "./environment";
 import { resolveCurrentCodexRolloutEnvironment } from "./codex-rollout-environment";
 
@@ -51,7 +55,7 @@ function pathIdentity(value: string): string {
 
 function contains(root: string, path: string): boolean {
   const rel = relative(pathIdentity(root), pathIdentity(path));
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return isWithinRoot(rel);
 }
 
 function absolutePaths(value: unknown, field: string): string[] {
@@ -91,7 +95,7 @@ function sandboxPolicy(value: unknown, roots: string[], writableRoots: string[])
 
 function validateStoredEnvironment(value: unknown): StoredThreadEnvironment {
   const parsed = record(value);
-  if (!parsed || typeof parsed.cwd !== "string" || !isAbsolute(parsed.cwd) || typeof parsed.updatedAt !== "number") {
+  if (!parsed || typeof parsed.cwd !== "string" || !isAbsolute(parsed.cwd) || typeof parsed.updatedAt !== "number" || !Number.isFinite(parsed.updatedAt)) {
     throw new Error("Invalid persisted ChatGPT thread environment");
   }
   const cwd = resolve(parsed.cwd);
@@ -119,7 +123,8 @@ function authority(environment: ChatGptTurnEnvironment, updatedAt: number): Stor
   };
 }
 
-function sameAuthority(left: ChatGptTurnEnvironment, right: ChatGptTurnEnvironment): boolean {
+function sameAuthority(claim: ChatGptEnvironmentClaim, right: ChatGptTurnEnvironment): boolean {
+  const left = claim.environment;
   const samePaths = (a: string[], b: string[]): boolean => {
     const expected = new Set(b.map(pathIdentity));
     return a.length === expected.size && a.every(path => expected.has(pathIdentity(path)));
@@ -128,7 +133,7 @@ function sameAuthority(left: ChatGptTurnEnvironment, right: ChatGptTurnEnvironme
     && samePaths(left.roots, right.roots)
     && samePaths(left.writableRoots, right.writableRoots)
     && left.sandboxPolicy.type === right.sandboxPolicy.type
-    && (left.sandboxPolicy.type === "dangerFullAccess" || (right.sandboxPolicy.type !== "dangerFullAccess"
+    && (!claim.statesNetworkAccess || left.sandboxPolicy.type === "dangerFullAccess" || (right.sandboxPolicy.type !== "dangerFullAccess"
       && left.sandboxPolicy.networkAccess === right.sandboxPolicy.networkAccess));
 }
 
@@ -139,6 +144,7 @@ function sameAuthority(left: ChatGptTurnEnvironment, right: ChatGptTurnEnvironme
  */
 export class ChatGptThreadEnvironmentStore {
   private loaded = false;
+  private persistenceDisabled = false;
   private readonly threads = new Map<string, StoredThreadEnvironment>();
 
   constructor(
@@ -162,10 +168,14 @@ export class ChatGptThreadEnvironmentStore {
       const historicalMessages = hasCurrentContext && !currentCompaction && lineage
         ? unattributedChatGptEnvironmentMessages(parsed) : undefined;
       const steeringClaim = hasCurrentContext && !currentCompaction
-        ? extractChatGptSteeringEnvironmentClaim(parsed) : undefined;
-      const calendarDelta = hasCurrentContext && !currentCompaction && hasChatGptCalendarEnvironmentDelta(parsed);
-      if (hasCurrentContext && !currentCompaction && !historicalMessages && !steeringClaim && !calendarDelta) throw error;
-      const currentClaim = currentCompaction ? extractChatGptContinuationEnvironmentClaim(parsed) : steeringClaim;
+        ? extractChatGptSteeringEnvironmentClaimDetails(parsed) : undefined;
+      const calendarDelta = hasCurrentContext && !currentCompaction
+        ? extractChatGptCalendarEnvironmentDelta(parsed) : undefined;
+      const nativeCompaction = hasCurrentContext && !currentCompaction && !steeringClaim && !calendarDelta
+        ? extractChatGptNativeCompactionEnvironment(parsed) : undefined;
+      if (hasCurrentContext && !currentCompaction && !historicalMessages && !steeringClaim && !calendarDelta && !nativeCompaction) throw error;
+      const currentClaim = currentCompaction
+        ? extractChatGptContinuationEnvironmentClaimDetails(parsed) : steeringClaim ?? nativeCompaction?.claim;
       const rolloutIdentity = lineage ?? extractChatGptRootThreadMetadata(parsed);
       // Automatic compaction has a current turn_context; standalone compaction has only its
       // source turn_context. Either must be the latest native record, never an arbitrary ancestor.
@@ -179,14 +189,14 @@ export class ChatGptThreadEnvironmentStore {
           turnId: identity.turnId,
           ...(compactionSourceTurnId ? { compactionSourceTurnId } : {}),
           ...(historicalMessages ? { historicalEnvironmentMessages: historicalMessages } : {}),
+          ...(nativeCompaction ? { compactedEnvironmentItems: nativeCompaction.items } : {}),
+          ...(calendarDelta ? { calendarEnvironmentDelta: calendarDelta } : {}),
+          ...(currentClaim ? { currentClaim } : {}),
           tools: parsed.context.tools,
         });
         if (rolloutEnvironment) {
-          if (calendarDelta && rolloutEnvironment.sandboxPolicy.type !== "dangerFullAccess") {
-            throw new Error("Calendar environment delta conflicts with its current Codex rollout");
-          }
           if (currentClaim && !sameAuthority(currentClaim, rolloutEnvironment)) {
-            throw new Error(`${currentCompaction ? "Compaction continuation" : "Steering"} environment conflicts with its current Codex rollout`);
+            throw new Error(`${currentCompaction || nativeCompaction ? "Compaction continuation" : "Steering"} environment conflicts with its current Codex rollout`);
           }
           this.set(rolloutIdentity.threadId, rolloutEnvironment);
           return rolloutEnvironment;
@@ -258,26 +268,46 @@ export class ChatGptThreadEnvironmentStore {
     if (this.loaded) return;
     this.loaded = true;
     if (!this.path || !existsSync(this.path)) return;
-    const parsed = JSON.parse(readFileSync(this.path, "utf8")) as Partial<StoredThreadEnvironmentFile>;
-    const rawThreads = record(parsed.threads);
-    if (parsed.version !== 1 || !rawThreads) {
-      throw new Error(`Invalid ChatGPT thread environment store: ${this.path}`);
+    try {
+      const parsed = record(JSON.parse(readFileSync(this.path, "utf8")));
+      const rawThreads = record(parsed?.threads);
+      if (parsed?.version !== 1 || !rawThreads) throw new Error("Invalid store schema");
+      const cutoff = this.now() - THREAD_ENVIRONMENT_TTL_MS;
+      const entries: Array<readonly [string, StoredThreadEnvironment]> = [];
+      for (const [threadId, value] of Object.entries(rawThreads)) {
+        try {
+          const environment = validateStoredEnvironment(value);
+          if (environment.updatedAt >= cutoff) entries.push([threadId, environment]);
+        } catch {
+          this.disablePersistence("invalid_entry");
+        }
+      }
+      entries.sort((left, right) => left[1].updatedAt - right[1].updatedAt);
+      for (const [threadId, environment] of entries.slice(-MAX_THREAD_ENVIRONMENTS)) this.threads.set(threadId, environment);
+    } catch {
+      this.disablePersistence("unreadable_store");
     }
-    const cutoff = this.now() - THREAD_ENVIRONMENT_TTL_MS;
-    const entries = Object.entries(rawThreads)
-      .map(([threadId, value]) => [threadId, validateStoredEnvironment(value)] as const)
-      .filter(([, environment]) => environment.updatedAt >= cutoff)
-      .sort((left, right) => left[1].updatedAt - right[1].updatedAt)
-      .slice(-MAX_THREAD_ENVIRONMENTS);
-    for (const [threadId, environment] of entries) this.threads.set(threadId, environment);
+  }
+
+  private disablePersistence(reason: string): void {
+    if (this.persistenceDisabled) return;
+    this.persistenceDisabled = true;
+    // Preserve the original file as evidence. Do not overwrite corrupt/unknown schemas or
+    // include its contents, filesystem paths or task IDs in diagnostics. Fresh independently
+    // verified authority remains usable in memory; rejected entries never grant authority.
+    diagnosticEvent("warning", "environment.cache_unavailable", { reason, outcome: "memory_only" });
   }
 
   private persist(): void {
-    if (!this.path) return;
+    if (!this.path || this.persistenceDisabled) return;
     const payload: StoredThreadEnvironmentFile = {
       version: 1,
       threads: Object.fromEntries(this.threads),
     };
-    atomicWriteFile(this.path, `${JSON.stringify(payload, null, 2)}\n`);
+    try {
+      atomicWriteFile(this.path, `${JSON.stringify(payload, null, 2)}\n`);
+    } catch {
+      this.disablePersistence("write_failed");
+    }
   }
 }

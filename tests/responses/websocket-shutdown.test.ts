@@ -94,3 +94,54 @@ test("failed reader cancellation propagates after other connection cleanup settl
   expect(failure.errors[0].errors[0].message).toBe("fixture cleanup failure");
   expect(f.adapter.activeCount()).toBe(0);
 });
+
+test("an already errored response echoes its stored cancellation error without poisoning later shutdown", async () => {
+  const f = fixture(), ws = f.connect();
+  let cancelCalls = 0;
+  f.requests[0]!.response.resolve(new Response(new ReadableStream({
+    start(controller) {
+      f.requests[0]!.request.signal.addEventListener("abort", () => {
+        controller.error(f.requests[0]!.request.signal.reason);
+      }, { once: true });
+    },
+    cancel() { cancelCalls++; },
+  }), { headers: { "content-type": "text/event-stream" } }));
+  await tick();
+  f.adapter.websocket.close!(ws, 1000, "native interrupt");
+  await tick();
+  expect(cancelCalls).toBe(0); // The stream is already errored; its cancel hook never ran.
+  expect(f.adapter.activeCount()).toBe(0);
+  f.adapter.closeAll();
+  const result = await f.adapter.settled().then(() => "settled", error => error);
+  expect(result).toBe("settled");
+});
+
+test("a late errored dispatcher body does not turn an existing stream failure into shutdown cleanup failure", async () => {
+  const f = fixture(), ws = f.connect();
+  f.adapter.websocket.close!(ws, 1000, "native interrupt");
+  let cancelCalls = 0;
+  const original = new Error("upstream already failed");
+  f.requests[0]!.response.resolve(new Response(new ReadableStream({
+    start(controller) { controller.error(original); },
+    cancel() { cancelCalls++; },
+  }), { headers: { "content-type": "text/event-stream" } }));
+  await tick();
+  expect(cancelCalls).toBe(0);
+  expect(f.adapter.activeCount()).toBe(0);
+  f.adapter.closeAll();
+  expect(await f.adapter.settled().then(() => "settled", error => error)).toBe("settled");
+});
+
+test("a real cancel hook failure equal to the abort reason is still a cleanup failure", async () => {
+  const f = fixture(); f.connect();
+  let cancelCalls = 0;
+  f.requests[0]!.response.resolve(new Response(new ReadableStream({
+    cancel() { cancelCalls++; throw f.requests[0]!.request.signal.reason; },
+  }), { headers: { "content-type": "text/event-stream" } }));
+  await tick(); f.adapter.closeAll(); await tick();
+  const result = await f.adapter.settled().then(() => undefined, error => error);
+  expect(cancelCalls).toBe(1);
+  expect(result).toBeInstanceOf(AggregateError);
+  expect(result.errors[0].errors[0]).toBe(f.requests[0]!.request.signal.reason);
+  expect(f.adapter.activeCount()).toBe(0);
+});

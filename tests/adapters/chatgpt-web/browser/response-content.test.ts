@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { ChatGptResponseSource } from "../../../../src/adapters/chatgpt-web/browser/response-source";
-import { responseContent } from "../../../../src/adapters/chatgpt-web/browser/response-content";
+import { responseContent, unwrapWritingBlock } from "../../../../src/adapters/chatgpt-web/browser/response-content";
 import { replayChatGptResponseEvidence } from "../../../../src/adapters/chatgpt-web/browser/response-replay";
 
 const archive = JSON.parse(readFileSync(new URL("../../../../docs/investigations/2026-10-19-public-response-replay/public-events.json", import.meta.url), "utf8"));
@@ -78,4 +78,13 @@ test("reference conversion rejects stale code-point ranges and unsupported fallb
 test("literal Unicode in code and prose is not mistaken for an unsupported component", () => {
   const text = "Glyph \uF8FF\n\n```python\ns = '\uE000🙂'\n```";
   expect(responseContent({ parts: [text], references: [], citations: [] })).toBe(text);
+});
+
+test("only a single whole-reply writing wrapper is removed from delivered text", () => {
+  const body = "# 标题\n\n正文\n\n- :::writing 只是文字";
+  expect(unwrapWritingBlock(`:::writing{variant="document" id="1" title="题"}\n${body}\n:::\n`)).toBe(body);
+  // Ambiguous shapes stay exactly as sent, including a marker quoted inside a code fence.
+  for (const kept of ["plain text", `:::writing{id="1"}\nopen only`, `before\n:::writing{id="1"}\nx\n:::`,
+    `:::writing{id="1"}\na\n:::\n\n:::writing{id="2"}\nb\n:::`,
+    `:::writing{id="1"}\n\`\`\`md\n:::writing{id="2"}\n\`\`\`\n:::`]) expect(unwrapWritingBlock(kept)).toBe(kept);
 });

@@ -1,8 +1,19 @@
 import { expect, test } from "bun:test";
 import { diagnosticContext, diagnosticEvent } from "../src/diagnostics";
-import { diagnosticError, parseDiagnosticLine, safeDetail, type DiagnosticRecord } from "../launcher/shared/diagnostic-event.cjs";
+import { PREFIX, createDiagnosticRecord, diagnosticError, parseDiagnosticLine, safeDetail, type DiagnosticRecord, type DiagnosticValue } from "../launcher/shared/diagnostic-event.cjs";
 import { ChatGptBrowserWorker } from "../src/adapters/chatgpt-web/browser/browser-worker";
 import { handoffRejectionDiagnostics } from "../src/adapters/chatgpt-web/tools/handoff-validation";
+
+test("generic sanitization preserves its value types while diagnostic records always expose object details", () => {
+  const values: DiagnosticValue[] = [safeDetail(null), safeDetail(true), safeDetail(2), safeDetail("private"), safeDetail([1, "private"])];
+  expect(values).toEqual([null, true, 2, "[removed]", [1, "[text removed]"]]);
+  const record = createDiagnosticRecord("info", "runtime.fixture", { message: "retained" });
+  for (const detail of [null, true, 2, "private", [1, "private"]]) {
+    expect(parseDiagnosticLine(PREFIX + JSON.stringify({ ...record, detail })))
+      .toMatchObject({ event: "runtime.fixture", eventId: record.eventId, detail: {} });
+  }
+  expect(parseDiagnosticLine(PREFIX + JSON.stringify(record))?.detail.message).toBe("retained");
+});
 
 test("send failure scope retains only its structural enum", () => {
   expect(safeDetail({ sendFailureScope: "task" })).toEqual({ sendFailureScope: "task" });
@@ -71,6 +82,8 @@ test("handoff comparison logs only declared identities, including for identifier
     { handoffScope: "top_level", candidates: [{ toolName: "functions.apply_patch", nameMatched: false, qualifiedNameMatched: true }] },
   ] });
   expect(safeDetail({ handoffScope: "PRIVATE_SCOPE" })).toEqual({ handoffScope: "[text removed]" });
+  expect(safeDetail({ confirmationKind: "no_final" })).toEqual({ confirmationKind: "no_final" });
+  expect(safeDetail({ confirmationKind: "PRIVATE_KIND" })).toEqual({ confirmationKind: "[text removed]" });
 });
 
 async function capture(run: () => Promise<void>) {
