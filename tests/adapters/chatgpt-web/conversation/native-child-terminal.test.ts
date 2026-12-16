@@ -16,7 +16,7 @@ import { parseDiagnosticLine, type DiagnosticRecord } from "../../../../launcher
 
 for (const terminal of ["turn_aborted", "task_complete"] as const) {
   test(`shared adapter observes native child ${terminal} without an Interrupt hook (loopback fixture)`, async () => {
-    const home = realpathSync(mkdtempSync(join(tmpdir(), "w2h-native-child-terminal-")));
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "w2h-ct-")));
     const previousHome = process.env.CODEX_HOME;
     const threadId = crypto.randomUUID(), turnId = crypto.randomUUID(), parentThreadId = crypto.randomUUID();
     const token = crypto.randomUUID() + crypto.randomUUID(), releases: any[] = [];
@@ -34,7 +34,7 @@ for (const terminal of ["turn_aborted", "task_complete"] as const) {
       helper: { executable: process.execPath, script: import.meta.path }, partition: "persist:web2harness-dev-chatgpt",
       idleUrl: LAUNCHER_BROWSER_IDLE_URL, surfaceId: "launcher_surface_id_0123456789AB",
       surfaceTargets: { launcher_surface_id_0123456789AB: "fixture-owned-target" }, createdAt: new Date().toISOString(),
-    }));
+    }), { mode: 0o600 });
     const file = join(home, "sessions", "2026", "11", "23", `rollout-2026-11-23T04-24-22-${threadId}.jsonl`);
     mkdirSync(join(home, "sessions", "2026", "11", "23"), { recursive: true });
     writeFileSync(join(home, "config.toml"), `sqlite_home = ${JSON.stringify(home)}\n`);

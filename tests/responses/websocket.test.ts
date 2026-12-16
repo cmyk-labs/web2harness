@@ -987,9 +987,16 @@ describe("Responses WebSocket bounded backpressure", () => {
 
   test("send(-1) pauses upstream and drain never resends the buffered frame", async () => {
     const f = synthetic({ dispatch: async () => sse(frame({ type: "response.created" }) + frame(completed())) });
+    let remaining = 0;
+    Object.assign(f.ws, { getBufferedAmount: () => remaining });
     f.receive(create());
     await Bun.sleep(10);
     expect(f.frames.map(e => e.type)).toEqual(["response.created"]);
+    remaining = 1;
+    f.adapter.websocket.drain!(f.ws);
+    await Bun.sleep(10);
+    expect(f.frames.map(e => e.type)).toEqual(["response.created"]);
+    remaining = 0;
     f.adapter.websocket.drain!(f.ws);
     await Bun.sleep(10);
     expect(f.frames.map(e => e.type)).toEqual(["response.created", "response.completed"]);

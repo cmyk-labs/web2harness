@@ -559,6 +559,10 @@ export function createResponsesWebSocketAdapter(options: ResponsesWebSocketOptio
       enqueue(ws, body, event.generate === false, streamId);
     },
     drain(ws) {
+      // uWebSockets also emits drain after a partial write. Releasing the
+      // producer then can stack several large final events in the same buffer.
+      // Keep the original deadline and never resend the already queued frame.
+      if (ws.data.blocked && ws.getBufferedAmount() > 0) return;
       clearTimeout(ws.data.backpressureTimer);
       const blocked = ws.data.blocked;
       ws.data.blocked = undefined;

@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createServer } from "node:net";
@@ -14,7 +14,7 @@ import { parseDiagnosticLine } from "../../../../launcher/shared/diagnostic-even
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 function fixture() {
-  const root = mkdtempSync(join(realpathSync(tmpdir()), "w2h-text-reservation-"));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "w2h-tr-"));
   const broker = TurnBroker.forSocket(defaultBrokerEndpoint(root));
   const environment = { cwd: root, roots: [root], writableRoots: [],
     sandboxPolicy: { type: "readOnly" as const, networkAccess: false },
@@ -23,7 +23,7 @@ function fixture() {
   cleanups.push(async () => {
     await broker.close();
     expect(dirname(root)).toBe(realpathSync(tmpdir()));
-    expect(basename(root).startsWith("w2h-text-reservation-")).toBe(true);
+    expect(basename(root).startsWith("w2h-tr-")).toBe(true);
     rmSync(root, { recursive: true });
   });
   return { root, broker, owner, environment };
@@ -225,7 +225,12 @@ test("older owner protocol refuses continuation without attempting an unsupporte
       socket.end(JSON.stringify({ id: request.id, result: { browserReplyFence: true } }) + "\n");
     });
   });
-  await new Promise<void>(resolve => server.listen(broker.socketPath, resolve));
+  // The legacy fixture listens directly, bypassing TurnBroker's directory creation.
+  if (process.platform !== "win32") mkdirSync(dirname(broker.socketPath), { recursive: true, mode: 0o700 });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(broker.socketPath, resolve);
+  });
   try {
     expect(await new RemoteTurnBroker(broker.socketPath).reserveTextContinuation("fixture", 0, 1))
       .toEqual({ state: "denied", reason: "unsupported" });
