@@ -33,6 +33,7 @@ export interface ResponsesWebSocketData {
   pendingBytes: number;
   blocked?: PendingFrame;
   backpressureTimer?: ReturnType<typeof setTimeout>;
+  drainCheck?: ReturnType<typeof setTimeout>;
 }
 
 export interface ResponsesWebSocketLimits {
@@ -269,6 +270,7 @@ export function createResponsesWebSocketAdapter(options: ResponsesWebSocketOptio
     data.closed = true;
     sockets.delete(ws);
     clearTimeout(data.backpressureTimer);
+    clearTimeout(data.drainCheck);
     const error = new WebSocketTransportFailure("websocket_disconnected");
     data.steering?.close();
     for (const lane of data.lanes.values()) {
@@ -290,6 +292,25 @@ export function createResponsesWebSocketAdapter(options: ResponsesWebSocketOptio
     ws.close(code, reason);
   }
 
+  function resumeWriter(ws: Socket): void {
+    const data = ws.data;
+    if (data.closed || !data.blocked) return;
+    clearTimeout(data.drainCheck);
+    // A partial drain can leave bytes queued without a final notification.
+    // Reserve room for the next event and keep the original send deadline.
+    const buffered = ws.getBufferedAmount();
+    if (buffered > 0 && buffered + data.pendingBytes + limits.maxEventBytes > limits.maxBufferedBytes) {
+      data.drainCheck = setTimeout(() => resumeWriter(ws), 10);
+      return;
+    }
+    clearTimeout(data.backpressureTimer);
+    const blocked = data.blocked;
+    data.blocked = undefined;
+    blocked.resolve();
+    flush(ws);
+    schedule(ws);
+  }
+
   function flush(ws: Socket): void {
     const data = ws.data;
     while (!data.closed && !data.blocked && data.pending.length) {
@@ -302,9 +323,10 @@ export function createResponsesWebSocketAdapter(options: ResponsesWebSocketOptio
         frame.reject(new WebSocketTransportFailure("websocket_send_failed", sendError));
         closeSocket(ws, 1011, "Responses transport send failed");
       } else if (sent === -1) {
-        // Bun has ALREADY queued this frame. Resolve on drain; never send it a second time.
+        // Bun has already queued this frame. Never send it a second time.
         data.blocked = frame;
         data.backpressureTimer = setTimeout(() => closeSocket(ws, 1013, "Responses backpressure timeout"), limits.backpressureTimeoutMs);
+        if (ws.getBufferedAmount() > 0) data.drainCheck = setTimeout(() => resumeWriter(ws), 10);
       } else frame.resolve();
     }
   }
@@ -558,18 +580,7 @@ export function createResponsesWebSocketAdapter(options: ResponsesWebSocketOptio
       // explicitly, even though it does not belong in the HTTP Responses JSON body.
       enqueue(ws, body, event.generate === false, streamId);
     },
-    drain(ws) {
-      // uWebSockets also emits drain after a partial write. Releasing the
-      // producer then can stack several large final events in the same buffer.
-      // Keep the original deadline and never resend the already queued frame.
-      if (ws.data.blocked && ws.getBufferedAmount() > 0) return;
-      clearTimeout(ws.data.backpressureTimer);
-      const blocked = ws.data.blocked;
-      ws.data.blocked = undefined;
-      blocked?.resolve();
-      flush(ws);
-      schedule(ws);
-    },
+    drain: resumeWriter,
     close(ws, code) { observeClose(ws, code, "peer_observed"); releaseSocket(ws); },
   };
 

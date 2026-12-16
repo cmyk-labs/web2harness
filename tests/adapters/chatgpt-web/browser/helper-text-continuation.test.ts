@@ -23,7 +23,7 @@ function turnFixture(overrides: Partial<BrowserTurn> = {}): BrowserTurn {
 }
 
 test("helper and remote broker carry two owner reservations and one >5M aggregate commit through real IPC", async () => {
-  const root = mkdtempSync(join(realpathSync(tmpdir()), "w2h-helper-text-reserve-"));
+  const root = mkdtempSync(join(realpathSync(tmpdir()), "w2h-hr-"));
   const broker = TurnBroker.forSocket(defaultBrokerEndpoint(root));
   const owner = new RemoteTurnBroker(broker.socketPath);
   const token = await broker.registerHandoff({ cwd: root, roots: [root], writableRoots: [],
@@ -133,7 +133,7 @@ test("helper and remote broker carry two owner reservations and one >5M aggregat
     finally {
       for (const logger of loggers) logger.mockRestore();
       expect(dirname(root)).toBe(realpathSync(tmpdir()));
-      expect(basename(root).startsWith("w2h-helper-text-reserve-")).toBe(true);
+      expect(basename(root).startsWith("w2h-hr-")).toBe(true);
       rmSync(root, { recursive: true });
     }
   }

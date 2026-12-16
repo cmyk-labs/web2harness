@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve, toNamespacedPath } from "node:path";
 import { chatGptTurnUserRevisionHistory, extractChatGptCompactionSourceRevision, extractChatGptThreadSpawnLineage, extractChatGptTurnEnvironment, extractChatGptTurnIdentity, extractChatGptTurnUserRevision } from "../../../../src/adapters/chatgpt-web/prompt/environment";
@@ -1088,7 +1088,7 @@ describe("trusted Codex task environment continuity", () => {
   }
 
   test("closed child lifecycle observation does not reopen environment authority", () => {
-    const codexHome = mkdtempSync(join(tmpdir(), "codex-child-lifecycle-")); temporaryRoots.push(codexHome);
+    const codexHome = mkdtempSync(join(realpathSync(tmpdir()), "codex-child-lifecycle-")); temporaryRoots.push(codexHome);
     const rolloutPath = join(codexHome, "sessions", "2026", "09", "04", `rollout-2026-09-04T15-30-36-${rolloutThreadId}.jsonl`);
     mkdirSync(dirname(rolloutPath), { recursive: true });
     writeFileSync(rolloutPath, [JSON.stringify(childSessionMeta()), JSON.stringify(childTurnContext())].join("\n") + "\n");

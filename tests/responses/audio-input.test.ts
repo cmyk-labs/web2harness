@@ -324,4 +324,4 @@ test("existing file-size, combined-count and mixed-remote budgets include audio"
     const bytes = Buffer.alloc(17_000_000); wav().copy(bytes); bytes[44] = i; return audio(bytes);
   });
   expect(() => chatGptPromptFilePayloads(compile(body(distinct)))).toThrow("50 MB");
-});
+}, 20_000); // Encoding and parsing 71 MB of fixtures can exceed Bun's 5 s default on Intel macOS.

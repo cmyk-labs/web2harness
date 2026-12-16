@@ -8,7 +8,7 @@ for (const phase of ["queued", "prepared"])
 for (const reason of ["cancelled", "superseded"])
 test(`MCP ${phase} ${reason} after observer disconnect keeps the daemon usable`, async () => {
   const parent = realpathSync(tmpdir());
-  const root = realpathSync(mkdtempSync(join(parent, "web2harness-cancel-process-")));
+  const root = realpathSync(mkdtempSync(join(parent, "w2h-cp-")));
   let child: ReturnType<typeof Bun.spawn> | undefined;
   try {
     const spawned = Bun.spawn([process.execPath, fileURLToPath(new URL("../../fixtures/chatgpt-cancellation-process.ts", import.meta.url)), phase, reason], {
@@ -23,7 +23,7 @@ test(`MCP ${phase} ${reason} after observer disconnect keeps the daemon usable`,
     expect(stdout).toContain("CANCELLATION_PROCESS_OK");
   } finally {
     if (child?.exitCode === null) { child.kill(); await child.exited; }
-    if (dirname(root) !== parent || !basename(root).startsWith("web2harness-cancel-process-")) throw new Error("Fixture ownership mismatch");
+    if (dirname(root) !== parent || !basename(root).startsWith("w2h-cp-")) throw new Error("Fixture ownership mismatch");
     rmSync(root, { recursive: true, force: true });
   }
 }, 15_000);

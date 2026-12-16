@@ -214,10 +214,12 @@ describe("Responses WebSocket HTTP transport", () => {
       const socket = new WebSocket(process.argv[1]);
       const expected = "中".repeat(5000001);
       let delta = "", complete = false;
-      const timer = setTimeout(() => { console.log(JSON.stringify({ timeout: true })); process.exit(2); }, 15000);
+      let lastEvent;
+      const timer = setTimeout(() => { console.log(JSON.stringify({ timeout: true, lastEvent, chars: delta.length })); process.exit(2); }, 15000);
       socket.onopen = () => socket.send(JSON.stringify({ type: "response.create", model: "exact-native-model", input: [] }));
       socket.onmessage = raw => {
         const event = JSON.parse(String(raw.data));
+        lastEvent = event.type;
         if (event.type === "error") { console.log(JSON.stringify({ error: event.error?.code })); process.exit(3); }
         if (event.type === "response.output_text.delta") delta += event.delta;
         if (event.type === "response.completed") {
@@ -228,11 +230,11 @@ describe("Responses WebSocket HTTP transport", () => {
         }
       };
       socket.onerror = () => process.exit(5);
-      socket.onclose = () => { if (!complete) process.exit(6); };
+      socket.onclose = ({ code }) => { if (!complete) { console.log(JSON.stringify({ code, lastEvent })); process.exit(6); } };
     `, f.url], { stdout: "pipe", stderr: "pipe" });
     try {
       const output = await new Response(child.stdout).text();
-      expect(await child.exited).toBe(0);
+      expect(await child.exited, output.slice(0, 256)).toBe(0);
       expect(JSON.parse(output.trim())).toEqual({ exact: true, status: "completed", chars: 5_000_001 });
       expect(requests).toBe(1);
     } finally { if (child.exitCode === null) child.kill(); }
@@ -992,13 +994,13 @@ describe("Responses WebSocket bounded backpressure", () => {
     f.receive(create());
     await Bun.sleep(10);
     expect(f.frames.map(e => e.type)).toEqual(["response.created"]);
-    remaining = 1;
+    remaining = 17 * 1024 * 1024;
     f.adapter.websocket.drain!(f.ws);
     await Bun.sleep(10);
     expect(f.frames.map(e => e.type)).toEqual(["response.created"]);
-    remaining = 0;
-    f.adapter.websocket.drain!(f.ws);
-    await Bun.sleep(10);
+    // Once a full event fits, resume even if no second drain arrives.
+    remaining = 1;
+    await until(() => f.frames.length === 2);
     expect(f.frames.map(e => e.type)).toEqual(["response.created", "response.completed"]);
     f.adapter.websocket.drain!(f.ws);
     await f.adapter.settled(); expect(f.closed).toEqual([]);
