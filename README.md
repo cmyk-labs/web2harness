@@ -2,7 +2,14 @@
   <img src="assets/readme/hero.svg" width="960" alt="WEB2HARNESS · CHATGPT WEB × CODEX — Reason with web models. Get it done in Codex. Your ChatGPT plan. Your Codex workflow. Put your available web models to work.">
 </p>
 
-**Web2Harness** — Use ChatGPT web models, including Pro when available to your account, in Codex with native tool calls, task context, streaming, and image inputs. Optional experimental 3× context budget. Web-model requests follow ChatGPT's web limits without consuming Codex quota. Native Tools is the default; no MCP connector or tunnel required.
+**Web2Harness** — Use ChatGPT web models, including Pro when available to your account, in Codex with native tool calls, task context, streaming, and image inputs. Optional experimental 3× context budget. Native Tools is the default; no MCP connector or tunnel required.
+
+> [!IMPORTANT]
+> **End of maintenance**
+>
+> On [December 14, 2026](https://help.openai.com/en/articles/6825453-chatgpt-release-notes), OpenAI began rolling out a shared usage allowance to ChatGPT Plus, Pro, and Business users. Under the new policy, higher reasoning and advanced models in ChatGPT on the web draw from the same allowance as Codex.
+>
+> In light of this change, **updates and maintenance for Web2Harness ended on December 17, 2026**.
 
 <p align="center">
   <a href="https://github.com/cmyk-labs/web2harness/releases/download/v2.6.0/web2harness-2.6.0-win-x64.exe"><img src="assets/readme/download-windows.svg" width="224" height="64" alt="Windows · x64 · Latest stable release"></a>&nbsp;
@@ -136,7 +143,7 @@ See the [development guide](docs/development.md) for environment setup, independ
 
 ## FAQ
 
-- **Do Web models consume Codex quota?** Web-model requests follow ChatGPT's web limits without consuming Codex quota. Requests to native Codex models still follow their usual quota rules.
+- **Does using web models affect my remaining Codex allowance?** If your account has [shared usage](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits), higher reasoning and advanced models count toward that allowance. Text chats on Instant are exempt, but any step that automatically switches to higher reasoning counts. Check **Settings → Usage** in ChatGPT for your remaining allowance and reset time.
 - **Does the experimental 3× budget increase the web model's capacity?** It triples the standard catalog window and compaction threshold on supported automatic Sol/Pro routes with file fallback enabled. Account limits and recall still depend on the web model. The bridge keeps context inline when it fits. An encoded context over 32 KiB can still fit inline or be sent in stages. Only when neither works can the enabled fallback send it as a TXT file. See [context budgets and file transport](docs/reference.md#context-files).
 - **Can I still use native Codex models?** Yes; Web models are additional entries. Native requests also pass through the local service while it manages the route. Before discontinuing the application, remove its integration as described in the [user guide](docs/user-guide.md).
 - **Does saving history guarantee reuse of the same web chat?** These settings are independent. History controls whether ChatGPT retains the chat; reuse also depends on the mode, task ownership, and context continuity.
