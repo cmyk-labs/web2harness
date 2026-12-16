@@ -33,6 +33,8 @@ bun run --cwd tools/license-issuer package:win
 
 打包复用项目已有的 Electron 与构建器。仅复制明确列出的界面文件、编译后的签发核心、图标与许可材料；私钥、签发记录、测试数据和浏览器状态均不打包。不创建系统服务、文件关联或安装卸载项。
 
+本地构建清单 `dist/windows/build.json` 中的 `executable` 和 `unpacked` 都以清单所在目录为基准。生成清单时若没有解包目录，`unpacked` 为 `null`。清单不提交到 Git。
+
 ```powershell
 bun run --cwd tools/license-issuer smoke-cli.ts
 node tools/license-issuer/smoke-gui.mjs

@@ -37,7 +37,10 @@ void build({ projectDir: stage, targets: Platform.WINDOWS.createTarget(["portabl
   const executable = path.join(output, "Web2Harness-LicenseIssuer.exe");
   fs.copyFileSync(path.join(artifacts, "Web2Harness-LicenseIssuer.exe"), executable);
   fs.writeFileSync(path.join(output, "使用说明.txt"), "Web2Harness 授权签发工具（Windows x64）\r\n\r\n双击 Web2Harness-LicenseIssuer.exe 即可运行，无需安装 Bun 或 Node.js。\r\n仅供发行方使用，请勿交给客户。私钥不包含在程序中。\r\n首次新建密钥，之后打开私钥，填写客户设备码及有效期并生成授权。\r\n可在“获取方式”中复制客户设备码命令。\r\n");
-  fs.writeFileSync(path.join(output, "build.json"), JSON.stringify({ executable, unpacked: path.join(artifacts, "win-unpacked"),
+  const unpacked = path.join(artifacts, "win-unpacked");
+  fs.writeFileSync(path.join(output, "build.json"), JSON.stringify({
+    executable: path.relative(output, executable),
+    unpacked: fs.existsSync(unpacked) ? path.relative(output, unpacked) : null,
     sha256: crypto.createHash("sha256").update(fs.readFileSync(executable)).digest("hex"), sourceFiles: [...files, "issuer-core.mjs"] }, null, 2));
   process.stdout.write(`Windows 桌面程序：${executable}\n`);
 }).catch(error => { console.error(error.message); process.exitCode = 1; });
