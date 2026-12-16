@@ -2,7 +2,7 @@
   <img src="assets/readme/hero.zh-CN.svg" width="960" alt="WEB2HARNESS · CHATGPT WEB × CODEX — 用 Web 模型推理。让 Codex 把事做完。你的 ChatGPT 订阅。你的 Codex 工作流。让可用的 Web 模型参与更多实际任务。">
 </p>
 
-**Web2Harness** — 在 Codex 中使用 ChatGPT 网页版模型，包括账号有权使用的 Pro，支持原生工具调用、任务上下文、流式响应和图片输入。可选实验性三倍上下文预算。默认采用原生工具模式，无需 MCP 连接器或隧道。
+**Web2Harness** — 在 Codex 中使用 ChatGPT 网页版模型，包括账号有权使用的 Pro，支持原生工具调用、任务上下文、流式响应和图片输入。可选实验性三倍上下文预算。使用网页模型时，将遵循 ChatGPT 的网页端限制，且不会消耗 Codex 的配额。默认采用原生工具模式，无需 MCP 连接器或隧道。
 
 > [!IMPORTANT]
 > **停更声明**
@@ -143,7 +143,7 @@ bun run dev:launcher
 
 ## 常见问题
 
-- **使用网页模型会影响 Codex 的可用额度吗？** 如果你的账号已启用[共享额度](https://help.openai.com/en/articles/20001625-understanding-chatgpt-and-codex-shared-usage-limits)，使用高阶推理或高级模型会消耗这份额度。Instant 文字聊天不计入额度，但自动切换到高阶推理的部分会计入。可在 ChatGPT 的「设置 → 用量」中查看剩余额度和重置时间。
+- **使用网页模型会消耗 Codex 配额吗**？使用网页模型时，将遵循 ChatGPT 的网页端限制，且不会消耗 Codex 的配额。原生 Codex 模型请求仍适用其原有配额规则。
 - **实验性三倍预算会增加网页模型的实际容量吗？** 支持的自动 Sol/Pro 路由开启文件兜底后，可将标准目录窗口和压缩阈值扩大至三倍。账号限制和内容召回仍取决于网页模型。上下文放得进单条消息时直接内联发送。编码后超过 32 KiB 仍可内联或分段发送。只有两种方式都不可行且已开启兜底时，才会作为 TXT 附件发送。详见[上下文预算与文件传输](docs/reference.zh-CN.md#context-files)。
 - **原有 Codex 模型还能用吗**？可以，Web 模型是新增入口。应用管理路由期间，原生请求也经过本地服务；需要停用应用时，先按[使用手册](docs/user-guide.zh-CN.md)移除集成。
 - **保存到历史就一定复用同一个网页聊天吗**？两者独立。保存历史决定 ChatGPT 是否保留记录；会话复用还取决于模式、任务归属和上下文连续性。
